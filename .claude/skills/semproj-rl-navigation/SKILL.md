@@ -35,7 +35,7 @@ The source of truth for *what* to run is `reports/Final paper and experiment pla
 | Metrics | `utils/metrics.py`, `utils/navigation_mesh.py` | Trajectory extraction, CR/DTW/NPL (+SPL/nDTW), Delaunay navmesh + funnel shortest path |
 | Configs | `configs/` | `base.yaml` defaults: algorithm=ppo, env=base_env, observation, backbone, head |
 | Rooms | `rooms/*.json` | `edges` (from/to), `start_pos`, `goal_pos`, optional `spawn_regions` (and goal/cue fields for twin rooms) |
-| Sweeps | `scripts/*.sh` | Self-contained Euler launchers (conda setup + `train.py --multirun` + `evaluate_metrics.py`) |
+| Sweeps | `scripts/*.sh` | Self-contained Euler launchers (venv setup + `train.py --multirun` + `evaluate_metrics.py`) |
 
 The plan's experiment settings are implemented as config keys. Their defaults reproduce the original behaviour. They include `env.colour_mode`, `env.colour_seed`, `env.goal_mode`, `env.information.*` (goal_info, position_info, goal_grid, reserve_info_slots), `env.max_turn_deg`, `env.action_type`, `env.collision_penalty`, `observation.masked_channels` and the `gru_backbone` config. The full list is in `references/codebase.md` § Experiment knobs. Before relying on a key, check `configs/` for it: the code keeps changing.
 
@@ -90,4 +90,4 @@ Read the neighbouring code and copy it. The recurring patterns are:
 - **Fully vectorised torch**, with no Python loops over envs. `mask = done` style resets, `torch.where` for branches.
 - **Hydra configs** are grouped by folder (`algorithm/`, `env/`, `observation/`, `backbone/`, `head/`) with long explanatory comments on non-obvious values, and a factory function per component.
 - **Logging:** `print(f"[PPO] key={value:.4f} …")` and W&B keys in Title Case ("Eval Success Rate").
-- **Sweep scripts** are self-contained bash with the conda/Euler header, `join()` for Hydra comma lists, one `NOW` timestamp per sweep, `|| echo "Some training jobs failed…"`, and `evaluate_metrics.py` at the end.
+- **Sweep scripts** are self-contained bash with the venv/Euler header, `join()` for Hydra comma lists, one `NOW` timestamp per sweep, `|| echo "Some training jobs failed…"`, and `evaluate_metrics.py` at the end.

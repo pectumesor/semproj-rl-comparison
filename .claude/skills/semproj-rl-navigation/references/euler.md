@@ -17,6 +17,12 @@
 - **Launcher job:** sbatch the sweep script itself with `--time=24:00:00`, or SLURM's default 1 h kills the launcher and the final `evaluate_metrics.py` never runs.
 - **W&B:** train.py logs `Metrics/*` (AUC, success, CR, SPL, nDTW, DTW, NPL) on each run; `scripts/log_metrics_to_wandb.py storage=… timestamp=… wandb.group=…` backfills runs that ended before that existed.
 
+## Python environment
+
+The venv `~/venvs/semproj` is built from the pinned `requirements.txt` with `bash scripts/build_venv.sh` (uv, no conda).
+To add a package, install it into the venv with `uv pip install --python ~/venvs/semproj/bin/python <pkg>`, then add the pin to
+`requirements.txt`.
+
 ## Script template (copy the header verbatim from an existing script)
 
 ```bash
@@ -26,9 +32,8 @@ set -euo pipefail
 ETH_USERNAME=eazevedo
 PROJECT_NAME=semproj
 SCRATCH=/cluster/scratch/${ETH_USERNAME}/${PROJECT_NAME}
-CONDA_ENVIRONMENT=semproj
-CONDA_ROOT=${HOME}/miniforge3
-# ... PROJECT_ROOT resolution, module load eth_proxy, conda activate (see scripts/hard_rooms.sh) ...
+VENV=${HOME}/venvs/semproj
+# ... PROJECT_ROOT resolution, module load eth_proxy, source "${VENV}/bin/activate" (see scripts/hard_rooms.sh) ...
 
 GROUP_NAME="e1_place_code_audit"
 ROOM_PATHS=("rooms/two_room.json" "rooms/four_room.json")
