@@ -121,23 +121,53 @@ def extract_trajectory_mlp(agent, env, nr_runs):
 
     return trajectories[:nr_traj_found], goals[:nr_traj_found], nr_traj_found
 
-def success_weighted_path_length(success, actual_lengths, starts, goals, json_path):
+def success_weighted_path_length(success, actual_lengths, starts, goals, json_path, references=None):
     """
     SPL (Anderson et al. 2018): mean over episodes of success * shortest / max(actual, shortest),
-    with the shortest path from the navigation mesh between each episode's own start and goal.
+    with the shortest path from the navigation mesh between each episode's own start and goal
+    (references: {episode: that path}, if already computed).
     """
     spl = np.zeros(len(success))
     for i in np.flatnonzero(success):
-        shortest = path_length(generate_reference_trajectory(json_path, start=starts[i], end=goals[i], log=False))
+        reference = references[i] if references is not None \
+            else generate_reference_trajectory(json_path, start=starts[i], end=goals[i], log=False)
+        shortest = path_length(reference)
         spl[i] = shortest / max(actual_lengths[i], shortest, 1e-8)
     return float(spl.mean())
 
+def score_episodes(trajectories, success, travelled, starts, goals, json_path, success_radius):
+    """
+    Every metric of one completion rate run, from its episodes: {"cr" [%], "spl", "dtw", "ndtw", "npl", "rev",
+    "rev_all"}. CR and SPL over all episodes, DTW, nDTW, NPL and rev over the goal-reaching ones, rev_all over all.
+    The episodes are the first `episodes` env slots, fixed before the rollout, so a long success counts as much as
+    a quick one. A metric with no episode to score is NaN (dropped before saving, see evaluate_model_on_metrics).
+    trajectories: (T_i + 1, 2) positions of each episode from the reset to the step it ended.
+    """
+    references, dtw, ndtw, npl = {}, [], [], []
+    for i in np.flatnonzero(success):
+        references[i] = generate_reference_trajectory(json_path, start=starts[i], end=goals[i], log=False)
+        # Ends on the goal itself, as extract_trajectory_* does, so the path and its reference share both ends
+        path = trajectories[i].copy()
+        path[-1] = goals[i]
+        distance = dynamic_time_warping(path, references[i])
+        if distance >= 0:
+            dtw.append(distance)
+            ndtw.append(normalized_dynamic_time_warping(path, references[i], success_radius, distance))
+        npl.append(normalized_path_length(path, references[i]))
+    revisits = [np.array([revisited_path_fraction(path) for path in trajectories])]
+
+    mean = lambda values: float(np.mean(values)) if len(values) > 0 else float("nan")
+    return {"cr": success.mean() * 100,
+            "spl": success_weighted_path_length(success, travelled, starts, goals, json_path, references),
+            "dtw": mean(dtw), "ndtw": mean(ndtw), "npl": mean(npl),
+            "rev": mean_revisits(revisits, [success]), "rev_all": mean_revisits(revisits)}
+
 def completion_rate_recurrent(agent, env, episodes, json_path):
 
-    """Recurrent counterpart of completion_rate_mlp, returns (completion rate [%], SPL)."""
+    """Recurrent counterpart of completion_rate_mlp, returns the same metrics (score_episodes)."""
 
     num_envs = env.num_envs
-    success_all, lengths_all, starts_all, goals_all = [], [], [], []
+    success_all, lengths_all, starts_all, goals_all, trajectories = [], [], [], [], []
     counted = 0
 
     while counted < episodes:
@@ -152,6 +182,9 @@ def completion_rate_recurrent(agent, env, episodes, json_path):
         goals   = env.unwrapped.goal_pos.clone()
         prev_pos = starts.clone()
         travelled = torch.zeros(num_envs, device=env.device)
+        # Every position of the batch, for the path of each episode up to the step it ended
+        positions = [starts.clone()]
+        steps = torch.zeros(num_envs, dtype=torch.long, device=env.device)
 
         # Only the first `take` envs are scored, so stop once those have finished
         take = min(num_envs, episodes - counted)
@@ -163,31 +196,34 @@ def completion_rate_recurrent(agent, env, episodes, json_path):
 
             travelled += torch.norm(info["agent_pos"] - prev_pos, dim=-1) * active
             prev_pos = info["agent_pos"].clone()
+            positions.append(prev_pos)
+            steps += active
             reached |= info["success"] & active
             active  &= ~done
 
+        positions, steps = torch.stack(positions).cpu().numpy(), steps.cpu().numpy()      # (T + 1, E, 2), (E,)
+        trajectories += [positions[:steps[i] + 1, i].copy() for i in range(take)]
         success_all.append(reached[:take].cpu().numpy())
         lengths_all.append(travelled[:take].cpu().numpy())
         starts_all.append(starts[:take].cpu().numpy())
         goals_all.append(goals[:take].cpu().numpy())
         counted += take
 
-    success = np.concatenate(success_all)
-    spl = success_weighted_path_length(success, np.concatenate(lengths_all),
-                                       np.concatenate(starts_all), np.concatenate(goals_all), json_path)
-    return success.mean() * 100, spl
+    return score_episodes(trajectories, np.concatenate(success_all), np.concatenate(lengths_all),
+                          np.concatenate(starts_all), np.concatenate(goals_all), json_path, env.unwrapped.goal_radius)
 
 def completion_rate_mlp(agent, env, episodes, json_path):
 
     """
-    Return the episode completion rate of the trained policy in percentage, and the SPL of
-    the same episodes. Episodes are rolled out in parallel across env.num_envs; batches repeat
-    until at least `episodes` episodes have been scored (the last batch is trimmed so
-    exactly `episodes` count toward the rate).
+    Return the episode completion rate of the trained policy in percentage and the other metrics of the same
+    episodes (SPL, DTW, nDTW, NPL, revisited path fraction), as score_episodes' dict.
+    Episodes are rolled out in parallel across env.num_envs; batches repeat until at least
+    `episodes` episodes have been scored (the last batch is trimmed so exactly `episodes` count
+    toward the rate).
     """
 
     num_envs = env.num_envs
-    success_all, lengths_all, starts_all, goals_all = [], [], [], []
+    success_all, lengths_all, starts_all, goals_all, trajectories = [], [], [], [], []
     counted = 0
 
     while counted < episodes:
@@ -198,6 +234,9 @@ def completion_rate_mlp(agent, env, episodes, json_path):
         goals   = env.unwrapped.goal_pos.clone()
         prev_pos = starts.clone()
         travelled = torch.zeros(num_envs, device=env.device)
+        # Every position of the batch, for the path of each episode up to the step it ended
+        positions = [starts.clone()]
+        steps = torch.zeros(num_envs, dtype=torch.long, device=env.device)
 
         # Only the first `take` envs are scored, so stop once those have finished
         take = min(num_envs, episodes - counted)
@@ -208,19 +247,21 @@ def completion_rate_mlp(agent, env, episodes, json_path):
 
             travelled += torch.norm(info["agent_pos"] - prev_pos, dim=-1) * active
             prev_pos = info["agent_pos"].clone()
+            positions.append(prev_pos)
+            steps += active
             reached |= info["success"] & active
             active  &= ~(terminated | truncated)
 
+        positions, steps = torch.stack(positions).cpu().numpy(), steps.cpu().numpy()      # (T + 1, E, 2), (E,)
+        trajectories += [positions[:steps[i] + 1, i].copy() for i in range(take)]
         success_all.append(reached[:take].cpu().numpy())
         lengths_all.append(travelled[:take].cpu().numpy())
         starts_all.append(starts[:take].cpu().numpy())
         goals_all.append(goals[:take].cpu().numpy())
         counted += take
 
-    success = np.concatenate(success_all)
-    spl = success_weighted_path_length(success, np.concatenate(lengths_all),
-                                       np.concatenate(starts_all), np.concatenate(goals_all), json_path)
-    return success.mean() * 100, spl
+    return score_episodes(trajectories, np.concatenate(success_all), np.concatenate(lengths_all),
+                          np.concatenate(starts_all), np.concatenate(goals_all), json_path, env.unwrapped.goal_radius)
 
 def _resample_polyline(points: np.ndarray, n_points: int) -> np.ndarray:
     """Resample a polyline to exactly `n_points`, evenly spaced by arc length (endpoints kept)."""
@@ -257,39 +298,103 @@ def dynamic_time_warping(test_trajectory, reference_trajectory):
     M = len(B)
     C = np.linalg.norm(A[:, None, :] - B[None, :, :], axis=-1)  # (N, M) local costs
 
-    D = np.zeros((N,M))
-    D[0,0] = C[0,0]
-    for n in range(1, N):
-        D[n, 0] = D[n-1, 0] + C[n,0]
-    for m in range(1, M):
-        D[0, m] = D[0, m-1] + C[0, m]
-    for n in range(1,N):
-        for m in range(1, M):
-            D[n, m] = C[n, m] + min(
-                D[n-1, m], D[n, m-1], D[n-1, m-1])
+    # D[n + 1, m + 1] = C[n, m] + min(D[n, m + 1], D[n + 1, m], D[n, m]), padded with inf so row and column 0
+    # need no special case. Cells on one anti-diagonal (n + m = k) only depend on the two before, so each
+    # diagonal is one vectorised step: N + M numpy calls instead of N * M Python ones (a 4096-step episode
+    # took ~15 s), with the same additions in the same order
+    D = np.full((N + 1, M + 1), np.inf)
+    D[0, 0] = 0.0
+    for k in range(N + M - 1):
+        n = np.arange(max(0, k - M + 1), min(N, k + 1))
+        m = k - n
+        D[n + 1, m + 1] = C[n, m] + np.minimum(np.minimum(D[n, m + 1], D[n + 1, m]), D[n, m])
 
-    return D[-1, -1]
+    return D[N, M]
 
 def normalized_path_length(test_trajectory, reference_trajectory):
 
     return -1 if len(test_trajectory) == 0 else path_length(test_trajectory) / path_length(reference_trajectory)
 
-def normalized_dynamic_time_warping(test_trajectory, reference_trajectory, success_radius):
+def normalized_dynamic_time_warping(test_trajectory, reference_trajectory, success_radius, dtw=None):
     """
     nDTW (Ilharco et al. 2019): exp(-DTW / (|R| * d_th)) in [0, 1], higher is better, with
     d_th the success radius. The reference is resampled to the test trajectory's length
-    inside dynamic_time_warping, so |R| = len(test_trajectory).
+    inside dynamic_time_warping, so |R| = len(test_trajectory). dtw: the pair's DTW, if already computed.
     """
-    dtw = dynamic_time_warping(test_trajectory, reference_trajectory)
+    dtw = dynamic_time_warping(test_trajectory, reference_trajectory) if dtw is None else dtw
     if dtw < 0:
         return -1
     return float(np.exp(-dtw / (len(test_trajectory) * success_radius)))
+
+# Same place / left it distances of the revisit metrics: LoopLabeler's eta1 / eta2 defaults (world units, the agent
+# walks at most max_speed = 13 per step). Fixed here instead of read from the aux config, so every arm is scored with
+# the same definition whether or not it trained a loop closure head
+REVISIT_RADIUS = 20.0
+REVISIT_LEAVE = 40.0
+
+def revisit_steps(trajectory, radius=REVISIT_RADIUS, leave=REVISIT_LEAVE, block=512):
+    """
+    Which steps of a trajectory come back to a place visited before, with the loop closure label's definition
+    (Mirowski et al. 2017, envs/env_utils.py LoopLabeler): step t revisits if an earlier position lies within
+    `radius` of p_t and the agent was farther than `leave` from p_t somewhere after it. Standing still or turning on
+    the spot never counts, only leaving and coming back. (T, 2) -> (T,) bool, in blocks of rows so a 4096-step
+    episode never needs the full T x T distance matrix.
+    """
+    points = np.asarray(trajectory, dtype=np.float32)
+    steps = np.arange(len(points))
+    revisit = np.zeros(len(points), dtype=bool)
+    for start in range(0, len(points), block):
+        rows = steps[start:start + block]
+        earlier = steps[None, :] < rows[:, None]                                         # (B, T)
+        dist = np.linalg.norm(points[rows, None, :] - points[None, :, :], axis=-1)        # (B, T)
+        close = (dist < radius) & earlier
+        far = (dist > leave) & earlier
+        # Far after the first close position = left the place it stands at and came back, as in LoopLabeler
+        close_seen = np.maximum.accumulate(close, axis=1)
+        revisit[rows] = (close_seen & far).any(axis=1)
+    return revisit
+
+def revisited_path_fraction(trajectory, radius=REVISIT_RADIUS, leave=REVISIT_LEAVE):
+    """
+    Share of the walked distance spent on ground already walked, in [0, 1], lower = less doubling back:
+
+        sum_t |p_t - p_{t-1}| * revisit_t / sum_t |p_t - p_{t-1}|
+
+    Weighted by distance, so time spent standing in a revisited spot adds nothing. With NPL it splits the path:
+    NPL * fraction is the revisited part in shortest-path lengths, NPL * (1 - fraction) the new ground. Backing out
+    of a dead end counts as revisiting, so 0 is only reachable when the way to the goal needs no backtracking.
+    NaN for a trajectory that never moved (a collapsed policy), which has no path to split.
+    """
+    points = np.asarray(trajectory, dtype=np.float64)
+    if len(points) < 2:
+        return float("nan")
+    step = np.linalg.norm(np.diff(points, axis=0), axis=1)                               # (T-1,)
+    total = step.sum()
+    if total <= 0:
+        return float("nan")
+    return float(step[revisit_steps(points, radius, leave)[1:]].sum() / total)
+
+def mean_revisits(fractions, success=None):
+    """
+    Mean over the episodes that moved (only the goal-reaching ones if `success`, the batches' masks, is given),
+    NaN if none did (dropped before saving, see evaluate_model_on_metrics).
+    """
+    fractions = np.concatenate(fractions)
+    if success is not None:
+        fractions = fractions[np.concatenate(success)]
+    fractions = fractions[np.isfinite(fractions)]
+    return float(fractions.mean()) if len(fractions) > 0 else float("nan")
 
 def evaluate_model_on_metrics(agent, env, episodes,
                                nr_runs, json_path, storage_path, backbone_type):
     """
     Score one trained seed and save its raw per-run values to storage_path as
-    {cr,spl,dtw,ndtw,npl}_values.npy. plot_mean_of_means later aggregates the seed folders.
+    {cr,spl,dtw,ndtw,npl,rev,rev_all}_values.npy. plot_mean_of_means later aggregates the seed folders.
+    All of them come from the same nr_runs completion rate runs of `episodes` episodes each, one value per run
+    (score_episodes): DTW, nDTW, NPL and rev from the run's goal-reaching episodes, rev_all from all of them, since a
+    policy that loops until it times out never shows up in rev.
+    Until Nov 22 DTW, nDTW and NPL scored the trajectories extract_trajectory_* returns: the first nr_runs of
+    num_envs parallel episodes to reach the goal, so the quickest and straightest ones (biased low).
 
     Every trajectory is compared with the shortest path between its own start and goal, so this
     also works with random starts/goals (with a fixed start and goal it is the room JSON's path).
@@ -297,45 +402,53 @@ def evaluate_model_on_metrics(agent, env, episodes,
 
     # Logs the room and its start_pos -> goal_pos reference to W&B, as before
     generate_reference_trajectory(json_path)
-    success_radius = env.unwrapped.goal_radius
+    values = run_metrics(agent, env, episodes, nr_runs, json_path, backbone_type)
 
-    # For Means of Means increase the nr_runs to > 1
+    storage_path = Path(storage_path)
+    storage_path.mkdir(parents=True, exist_ok=True)
+    for name, _, _ in MEAN_OF_MEANS_METRICS:
+        np.save(storage_path / f"{name}_values.npy", values[name])
+
+def run_metrics(agent, env, episodes, nr_runs, json_path, backbone_type):
+    """{metric: per-run values} of evaluate_model_on_metrics, NaN runs dropped (CR and SPL never are)."""
+    # A policy that never reaches the goal in a few horizons of num_envs episodes (extract_trajectory_*'s cutoff)
+    # is not rolled out further
     if backbone_type == "mlp":
-        trajectory, goals, nr_traj_found = extract_trajectory_mlp(agent, env, nr_runs)
+        _, _, nr_traj_found = extract_trajectory_mlp(agent, env, nr_runs)
         cr = completion_rate_mlp
     else:
-        trajectory, goals, nr_traj_found = extract_trajectory_recurrent(agent, env, nr_runs)
+        _, _, nr_traj_found = extract_trajectory_recurrent(agent, env, nr_runs)
         cr = completion_rate_recurrent
 
     if nr_traj_found == 0: # Untrained/bad policy, no successful trajectories found
         # CR and SPL are genuinely 0. DTW, nDTW and NPL are undefined without a trajectory, and 0 would read as a
-        # perfect DTW, so they are saved empty and plot_mean_of_means leaves this seed out of them
-        cr_values = np.zeros(nr_runs)
-        spl_values = np.zeros(nr_runs)
-        dtw_values = np.array([])
-        ndtw_values = np.array([])
-        npl_values = np.array([])
+        # perfect DTW, so they are saved empty and plot_mean_of_means leaves this seed out of them. No CR rollouts
+        # are run here either, so the revisits of the failed episodes are not measured
+        values = {name: np.array([]) for name, _, _ in MEAN_OF_MEANS_METRICS}
+        values["cr"], values["spl"] = np.zeros(nr_runs), np.zeros(nr_runs)
+        return values
 
-    else:
-        # CR/SPL roll out their own episodes; DTW and NPL score the goal-reaching rollouts found,
-        # which can be fewer than nr_runs if the extraction hit its cutoff
-        cr_spl = np.array([cr(agent, env, episodes, json_path)
-                           for _ in tqdm(range(nr_runs), desc="Evaluating completion rate")])
-        cr_values, spl_values = cr_spl[:, 0], cr_spl[:, 1]
-        references = [generate_reference_trajectory(json_path, start=traj[0], end=goal, log=False)
-                      for traj, goal in zip(trajectory, goals)]
-        dtw_values = np.array([dynamic_time_warping(traj, ref) for traj, ref in zip(trajectory, references)])
-        ndtw_values = np.array([normalized_dynamic_time_warping(traj, ref, success_radius)
-                                for traj, ref in zip(trajectory, references)])
-        npl_values = np.array([normalized_path_length(traj, ref) for traj, ref in zip(trajectory, references)])
+    runs = [cr(agent, env, episodes, json_path) for _ in tqdm(range(nr_runs), desc="Evaluating completion rate")]
+    values = {name: np.array([run[name] for run in runs]) for name, _, _ in MEAN_OF_MEANS_METRICS}
+    # A run with no goal-reaching episode (or, for rev_all, none that moved) has nothing to score (NaN), and NaN
+    # would poison every mean downstream
+    return {name: v if name in ("cr", "spl") else v[np.isfinite(v)] for name, v in values.items()}
 
+# Written by evaluate_path_metrics: the metrics whose definition changed after seeds were scored
+PATH_METRICS = ("dtw", "ndtw", "npl", "rev", "rev_all")
+
+def evaluate_path_metrics(agent, env, episodes, nr_runs, json_path, storage_path, backbone_type):
+    """
+    evaluate_model_on_metrics for seeds scored before the revisit metrics existed and before DTW/nDTW/NPL moved to
+    the CR episodes (scripts/revisit_eval.py): the same rollouts, saving only {dtw,ndtw,npl,rev,rev_all}_values.npy
+    and leaving the seed's CR and SPL as they were (unbiased already). Returns {metric: values} of those five.
+    """
+    values = run_metrics(agent, env, episodes, nr_runs, json_path, backbone_type)
     storage_path = Path(storage_path)
     storage_path.mkdir(parents=True, exist_ok=True)
-    np.save(storage_path / "cr_values.npy", cr_values)
-    np.save(storage_path / "spl_values.npy", spl_values)
-    np.save(storage_path / "dtw_values.npy", dtw_values)
-    np.save(storage_path / "ndtw_values.npy", ndtw_values)
-    np.save(storage_path / "npl_values.npy", npl_values)
+    for name in PATH_METRICS:
+        np.save(storage_path / f"{name}_values.npy", values[name])
+    return {name: values[name] for name in PATH_METRICS}
 
 # (file prefix, plot title, y-limits). CR is a percentage, see completion_rate_mlp
 MEAN_OF_MEANS_METRICS = [
@@ -344,6 +457,9 @@ MEAN_OF_MEANS_METRICS = [
     ("dtw",  "Dynamic time warping (DTW)",             None),
     ("ndtw", "Normalized DTW (nDTW)",                  (0.0, 1.0)),
     ("npl",  "Normalized path length (NPL)",           None),
+    # Lower = less doubling back, see revisited_path_fraction. On the CR episodes that reached the goal, then on all of them
+    ("rev",     "Revisited path fraction (successes)",    (0.0, 1.0)),
+    ("rev_all", "Revisited path fraction (all episodes)", (0.0, 1.0)),
 ]
 # Seeds saved before SPL/nDTW existed only have these, the others load as empty arrays
 REQUIRED_METRICS = ("cr", "dtw", "npl")
@@ -366,7 +482,8 @@ def load_seed_metrics(metric_dir):
     return per_seed
 
 # W&B key of each metric file prefix, logged under "Metrics/" on the run of its seed
-WANDB_METRIC_NAMES = {"cr": "Completion Rate", "spl": "SPL", "dtw": "DTW", "ndtw": "nDTW", "npl": "NPL"}
+WANDB_METRIC_NAMES = {"cr": "Completion Rate", "spl": "SPL", "dtw": "DTW", "ndtw": "nDTW", "npl": "NPL",
+                      "rev": "Revisited Path Fraction", "rev_all": "Revisited Path Fraction All Episodes"}
 
 def seed_metric_summary(seed_dir):
     """
@@ -436,7 +553,8 @@ def plot_mean_of_means(metric_dir, title="", spread="sem", show_runs=True):
         n_metric_seeds = len(metric_seeds)
 
         if n_metric_seeds == 0:
-            ax.text(0.5, 0.5, "no goal-reaching trajectories", ha="center", va="center",
+            # No goal-reaching trajectory, or every seed was scored before this metric existed
+            ax.text(0.5, 0.5, "no values", ha="center", va="center",
                     transform=ax.transAxes)
             ax.set_title(name)
             summary[key] = {"mean_of_means": float("nan"), "ci95_halfwidth": float("nan"),

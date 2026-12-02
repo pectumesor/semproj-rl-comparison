@@ -1,0 +1,15 @@
+# Ray distance (channel 3) re-encoded and appended to the rays as 2 * bands extra channels (E5, "how it is seen"),
+# see models/embeddings/ray_encoding.py. Applied in the embedding after masked_channels, so env and buffers keep 7
+#   none      as before
+#   sinusoid  bands log-spaced wavelengths from max_wavelength down to min_wavelength, sin and cos
+#   rff       Gaussian random Fourier features, frequencies ~ N(0, sigma^2)
+#   linear    learned 1x1 lift to the same 2 * bands channels: the control for "more channels"
+kind: none
+bands: 8
+# In normalised distance (1 = the ray range). min: about a door width over the range (~100 / 1000-1300 world units),
+# max: at least twice the largest distance, so the slowest band turns at most half a circle over [0, 1] and never
+# wraps (its cos is monotonic): every distance keeps a unique code
+min_wavelength: 0.05
+max_wavelength: 2.0
+sigma: 4.0      # rff: std of the frequencies, cycles per normalised distance
+seed: 0         # rff: frequencies fixed across RL seeds

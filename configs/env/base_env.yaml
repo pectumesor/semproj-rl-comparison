@@ -1,5 +1,14 @@
 name: "NavEnv"
 room_path: "rooms/test_room.json"
+# Glob of room JSONs to train on, one layout per env redrawn every episode (null = room_path only, as before).
+# room_path then names the run and is the room of the video and the final metrics. Goals: fixed (each layout's
+# goal_pos) or random
+room_set: null
+# Zero-shot transfer after training (scripts/train.py): best.pt is scored on each of these rooms with the training
+# sensor, into eval_metrics/<timestamp>/<room>/<name>/seed_<s>/transfer/<target room>
+transfer:
+  rooms: []
+  max_steps: null     # episode length in the target rooms, null = algorithm.max_steps
 
 num_classes: 3
 act_dim: 2
@@ -11,7 +20,11 @@ max_speed: 13.0
 # Max turn per step for action[0] = ±1. Used to be half the FOV, which made FOV sweeps
 # also change the action space; 90 keeps the old behaviour at fov=180
 max_turn_deg: 90
+# Ray range and distance normalisation: diagonal (the room's bounding-box diagonal) | horizontal (its width) |
+# fixed (max_range world units in every room, so a normalised distance means the same in training and transfer rooms;
+# it also normalises the goal distance of the information slots) | anything else: unlimited
 range_type: diagonal
+max_range: null
 ray_density: 0.2
 fov: 180
 

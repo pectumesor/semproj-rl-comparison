@@ -9,6 +9,13 @@ loop_closure_hidden_sizes: [128]
 depth_coeff: 1.0
 loop_closure_coeff: 1.0
 
+# Which modules the loop closure loss trains (the head itself always):
+#   full:     head + LSTM + observation encoder. Mirowski et al. 2017: one summed gradient on the shared parameters
+#   backbone: head + LSTM only, the encoder is trained by the RL (and depth) losses alone
+#   probe:    head only, on the detached LSTM output, so it measures what the memory holds without shaping it
+# The actor and critic never get a loop closure gradient: they are sibling heads on the LSTM output
+loop_closure_grad: full
+
 # Loop closure thresholds, in world units (rooms are ~100 units per cell, agent moves <= max_speed=13 per step).
 # eta1: max distance for two positions to count as the same place
 # eta2: min distance an intermediate position must reach, to rule out trivial loop closures on consecutive steps

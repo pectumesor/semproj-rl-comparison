@@ -22,9 +22,11 @@ class RayCast:
         self.fov       = cfg.env.fov
         self.num_rays  = num_rays
 
-        self.wall_starts = wall_starts          # (W, 2)
-        self.wall_ends   = wall_ends            # (W, 2)
-        self._r          = wall_ends - wall_starts  # (W, 2) precomputed wall directions
+        self.wall_starts = wall_starts          # (W, 2), or (E, W, 2) with one layout per env (see set_walls)
+        self.wall_ends   = wall_ends            # (W, 2) / (E, W, 2)
+        self._r          = wall_ends - wall_starts  # (W, 2) / (E, W, 2) precomputed wall directions
+        # (E, W) False for the padding walls of layouts with fewer walls than the longest one, None = all real
+        self.wall_valid  = None
 
         half_fov = float(np.deg2rad(self.fov / 2.0))
         self._ray_offsets = torch.linspace(
@@ -37,7 +39,19 @@ class RayCast:
         self.wall_ends    = self.wall_ends.to(device)
         self._r           = self._r.to(device)
         self._ray_offsets = self._ray_offsets.to(device)
+        if self.wall_valid is not None:
+            self.wall_valid = self.wall_valid.to(device)
         return self
+
+    def set_walls(self, wall_starts: torch.Tensor, wall_ends: torch.Tensor, wall_valid: torch.Tensor):
+        """
+        One layout per env (env.room_set): (E, W, 2) walls, padded to the longest layout, and the (E, W) mask of
+        the real ones. A zero-length padding wall can still "hit" a ray through its point, hence the mask.
+        """
+        self.wall_starts = wall_starts
+        self.wall_ends   = wall_ends
+        self._r          = wall_ends - wall_starts
+        self.wall_valid  = wall_valid
 
     def intersect(self, positions: torch.Tensor, d: torch.Tensor, return_index: bool = False):
         """
@@ -50,13 +64,15 @@ class RayCast:
             min_t:    (E, R)  in [0,1] fraction of |d| to closest wall; inf = no hit
             wall_idx: (E, R)  index of the closest wall, -1 = no hit (only if return_index)
         """
-        r = self._r                                              # (W, 2)
-        e = self.wall_starts[None, :, :] - positions[:, None, :]  # (E, W, 2)
+        # Shared walls get a leading env dim of 1, per-env walls (set_walls) already have one
+        r = self._r if self._r.dim() == 3 else self._r[None]               # (E or 1, W, 2)
+        starts = self.wall_starts if self.wall_starts.dim() == 3 else self.wall_starts[None]
+        e = starts - positions[:, None, :]                                 # (E, W, 2)
 
-        e_cross_r = cross2d(e, r[None, :, :])[:, None, :]     # (E, 1, W)
+        e_cross_r = cross2d(e, r)[:, None, :]     # (E, 1, W)
 
         d_exp = d[:, :, None, :]        # (E, R, 1, 2)
-        r_exp = r[None, None, :, :]     # (1, 1, W, 2)
+        r_exp = r[:, None, :, :]        # (E or 1, 1, W, 2)
         e_exp = e[:, None, :, :]        # (E, 1, W, 2)
 
         d_cross_r = cross2d(d_exp, r_exp) + 1e-8  # (E, R, W)
@@ -66,6 +82,8 @@ class RayCast:
         s = e_cross_d / d_cross_r  # (E, R, W)
 
         hit    = (t >= 0) & (t <= 1.0) & (s >= 0) & (s <= 1.0)
+        if self.wall_valid is not None:
+            hit = hit & self.wall_valid[:, None, :]
         t_hits = torch.where(hit, t, torch.full_like(t, float('inf')))
         min_t, wall_idx = t_hits.min(dim=-1)  # (E, R)
         if return_index:

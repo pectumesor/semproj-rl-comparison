@@ -13,16 +13,21 @@ class FrameStackMLP(nn.Module):
                 stack_depth: int,
                 hidden_sizes: Sequence[int],
                 out_feature_dim: int,
-                output_activation=nn.Identity):
+                output_activation=nn.Identity,
+                ray_encoder: nn.Module = None):
         super().__init__()
 
         self.net = build_mlp(input_dim * stack_depth, hidden_sizes, out_feature_dim, output_activation=output_activation)
+        # Optional distance encoding (E5), applied to every frame; input_dim counts its channels
+        self.ray_encoder = ray_encoder
 
     def forward(self, rays: torch.Tensor, proprio: torch.Tensor) -> torch.Tensor:
             # Input:
             #   - rays: (num_envs, stack_size, num_channels, num_rays)
             #   - proprio: (num_envs, stack_size, 4)
             num_envs, _, _, _ = rays.shape
+            if self.ray_encoder is not None:
+                rays = self.ray_encoder(rays) # (E,F,C,R) -> (E,F,C+2K,R)
 
             rays_flat = rays.flatten(2) # (E,F,C,R) -> (E,F,C*R)
             x = torch.cat([rays_flat, proprio], dim=-1) # (E,F,C*R+4) == (E,F,input_dim)
@@ -42,8 +47,11 @@ class FrameStackCNN(nn.Module):
                 ray_channels: int,
                 cnn_out_channels: int,
                 out_feature_dim: int,
-                output_activation=nn.Identity):
+                output_activation=nn.Identity,
+                ray_encoder: nn.Module = None):
         super().__init__()
+        # Optional distance encoding (E5), applied to every frame; ray_channels counts its channels
+        self.ray_encoder = ray_encoder
 
         # TODO: During experiments decide on the appropriate cnn_block depth
         self.block = nn.Sequential(*cnn_block(input_channels= stack_depth * ray_channels, output_channels= cnn_out_channels))
@@ -55,6 +63,8 @@ class FrameStackCNN(nn.Module):
             #   - rays: (num_envs, stack_size, num_channels, num_rays)
             #   - proprio: (num_envs, stack_size, 4)
             num_envs = rays.shape[0]
+            if self.ray_encoder is not None:
+                rays = self.ray_encoder(rays) # (E,F,C,R) -> (E,F,C+2K,R)
 
             # Stacked frames x ray encodings become the conv channels; convolve along the ray axis only
             rays = rays.flatten(1, 2) # (E,F,C,R) -> (E, F*C, R)

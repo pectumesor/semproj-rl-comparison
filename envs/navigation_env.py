@@ -1,4 +1,5 @@
 import io
+import glob
 import torch
 import numpy as np
 import gymnasium as gym
@@ -129,19 +130,46 @@ class NavigationEnv(gym.Env):
         self.walls = walls_json_to_numpy(cfg.env.room_path)
         ws_np, we_np = compute_starts_and_ends(self.walls)
         self.bounding_box = self.spawn_sampler.bounding_box
+
+        # -- Layouts: env.room_set trains on several rooms, one per env, redrawn every episode (room_path then only
+        # names the run and the rooms of the video and the final metrics, see scripts/train.py) --
+        room_set = cfg.env.get("room_set", None)
+        self.room_paths = sorted(glob.glob(room_set)) if room_set else [cfg.env.room_path]
+        if not self.room_paths:
+            raise ValueError(f"env.room_set={room_set} matches no room JSON")
+        self.multi_room = room_set is not None
+        self.samplers = ([InitialPositionSampler(path, wall_offset=WALL_OFFSET, device=device) for path in self.room_paths]
+                         if self.multi_room else [self.spawn_sampler])
+        self.room_idx = torch.zeros(num_envs, dtype=torch.long, device=device)   # layout of every env
+        if self.multi_room:
+            if self.goal_mode == "regions" or self.junction_shaping != 0.0:
+                raise ValueError("env.room_set supports goal_mode fixed/random without junction shaping")
+            self._load_layouts(device)
+            # Union of the layouts, for the xy position code and a diagonal ray range
+            boxes = np.array([sampler.bounding_box for sampler in self.samplers])
+            self.bounding_box = (boxes[:, 0].min(), boxes[:, 1].max(), boxes[:, 2].min(), boxes[:, 3].max())
+
         self.diagonal = diagonal_length(*self.bounding_box)
         if cfg.env.range_type == "diagonal":
             max_range = self.diagonal
         elif cfg.env.range_type == "horizontal":
             max_range = float(self.bounding_box[1] - self.bounding_box[0])
+        elif cfg.env.range_type == "fixed":
+            # Same sensor in every room: a normalised distance means the same world distance in training and in
+            # the transfer rooms (the diagonal one changes with the room's size)
+            max_range = float(cfg.env.max_range)
         else:
             max_range = torch.inf
+        # Normalises the goal distance of the information slots: the room's diagonal as before, or the sensor's range
+        self.distance_scale = max_range if cfg.env.range_type == "fixed" else self.diagonal
 
         wall_starts = torch.tensor(ws_np, dtype=torch.float32, device=device)
         wall_ends   = torch.tensor(we_np, dtype=torch.float32, device=device)
         self.ray_cast = RayCast(cfg, wall_starts, wall_ends, num_rays, max_range).to(device)
+        if self.multi_room:
+            self._apply_layouts()
 
-        self.agent_pos        = self.spawn_sampler.sample(self.num_envs)
+        self.agent_pos        = self.sample_positions(self.room_idx)
         self.facing_direction = torch.empty((self.num_envs,), device=self.device).uniform_(0, 2 * torch.pi)
 
         self.initial_pos = torch.tensor(
@@ -224,6 +252,47 @@ class NavigationEnv(gym.Env):
         self._action_low  = torch.as_tensor(self.action_space.low,  device=device)
         self._action_high = torch.as_tensor(self.action_space.high, device=device)
 
+    def _load_layouts(self, device):
+        """Walls, colours, starts and goals of every room in env.room_set, walls padded to the longest layout."""
+        layouts = [compute_starts_and_ends(walls_json_to_numpy(path)) for path in self.room_paths]
+        attributes = [wall_attributes_json(path) for path in self.room_paths]
+        num_walls = max(len(starts) for starts, _ in layouts)
+        K = len(self.room_paths)
+        self.room_wall_starts = torch.zeros(K, num_walls, 2, dtype=torch.float32, device=device)  # (K, W, 2)
+        self.room_wall_ends   = torch.zeros(K, num_walls, 2, dtype=torch.float32, device=device)
+        self.room_wall_valid  = torch.zeros(K, num_walls, dtype=torch.bool, device=device)        # (K, W)
+        self.room_wall_colours = torch.zeros(K, num_walls, 3, dtype=torch.float32, device=device)
+        self.room_cue_walls   = torch.zeros(K, num_walls, dtype=torch.bool, device=device)
+        for k, ((starts, ends), (colours, cue)) in enumerate(zip(layouts, attributes)):
+            n = len(starts)
+            self.room_wall_starts[k, :n] = torch.as_tensor(starts, dtype=torch.float32)
+            self.room_wall_ends[k, :n]   = torch.as_tensor(ends, dtype=torch.float32)
+            self.room_wall_valid[k, :n]  = True
+            self.room_wall_colours[k, :n] = torch.as_tensor(np.asarray(colours, dtype=np.float32))
+            self.room_cue_walls[k, :n]   = torch.as_tensor(np.asarray(cue, dtype=bool))
+        starts_goals = [start_goal_pos_from_json(path) for path in self.room_paths]
+        self.room_start_pos = torch.tensor([s for s, _ in starts_goals], dtype=torch.float32, device=device)  # (K, 2)
+        self.room_goal_pos  = torch.tensor([g for _, g in starts_goals], dtype=torch.float32, device=device)  # (K, 2)
+        self.room_walls = [walls_json_to_numpy(path) for path in self.room_paths]
+
+    def _apply_layouts(self):
+        """Point the ray cast and the wall colours at every env's layout (room_idx)."""
+        self.ray_cast.set_walls(self.room_wall_starts[self.room_idx], self.room_wall_ends[self.room_idx],
+                                self.room_wall_valid[self.room_idx])                       # (E, W, 2), (E, W)
+        self.wall_colours = self.room_wall_colours[self.room_idx]                          # (E, W, 3)
+        self.cue_walls    = self.room_cue_walls[self.room_idx]                             # (E, W)
+        self.walls        = self.room_walls[int(self.room_idx[0])]                         # drawn by render()
+
+    def sample_positions(self, room_idx: torch.Tensor) -> torch.Tensor:
+        """(N,) layout of every sample -> (N, 2) positions from that layout's spawn sampler."""
+        if not self.multi_room:
+            return self.spawn_sampler.sample(len(room_idx))   # one call, so single-room runs keep their random stream
+        pos = torch.empty(len(room_idx), 2, dtype=torch.float32, device=self.device)
+        for k, sampler in enumerate(self.samplers):   # a loop over layouts, every layout's envs at once
+            ids = (room_idx == k).nonzero(as_tuple=True)[0]
+            if len(ids):
+                pos[ids] = sampler.sample(len(ids))
+        return pos
 
 
     def compute_reward(self, success, collided=None):
@@ -239,15 +308,18 @@ class NavigationEnv(gym.Env):
 
     def _reset_goals(self, mask: torch.Tensor):
         """Pick the goal of every env in mask, after the agent positions are set."""
-        if self.goal_mode == "random":
+        if self.goal_mode == "fixed" and self.multi_room:
+            self.goal_pos[mask] = self.room_goal_pos[self.room_idx[mask]]
+        elif self.goal_mode == "random":
             ids = mask.nonzero(as_tuple=True)[0]
-            goals = self.spawn_sampler.sample(len(ids))
+            rooms = self.room_idx[ids]
+            goals = self.sample_positions(rooms)
             # Rejection sampling: keep start and goal at least min_goal_distance apart
             for _ in range(InitialPositionSampler.MAX_RESAMPLES):
                 close = torch.norm(goals - self.agent_pos[ids], dim=-1) < self.min_goal_distance
                 if not close.any():
                     break
-                goals[close] = self.spawn_sampler.sample(int(close.sum()))
+                goals[close] = self.sample_positions(rooms[close])
             self.goal_pos[ids] = goals
         elif self.goal_mode == "regions":
             idx = torch.randint(0, len(self.goal_points), (self.num_envs,), device=self.device)
@@ -280,10 +352,16 @@ class NavigationEnv(gym.Env):
         mask = (torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
                 if done is None else done)
 
-        rand_pos = self.spawn_sampler.sample(self.num_envs)
+        if self.multi_room:
+            # A new layout for every env that starts an episode
+            rooms = torch.randint(0, len(self.room_paths), (self.num_envs,), device=self.device)
+            self.room_idx[mask] = rooms[mask]
+            self._apply_layouts()
+        rand_pos = self.sample_positions(self.room_idx)
         rand_direction = torch.empty((self.num_envs,), device=self.device).uniform_(0, 2 * torch.pi)
 
-        self.agent_pos[mask]        = rand_pos[mask] if self.random_pos_flag else self.initial_pos
+        start_pos = self.room_start_pos[self.room_idx][mask] if self.multi_room else self.initial_pos
+        self.agent_pos[mask]        = rand_pos[mask] if self.random_pos_flag else start_pos
         self.facing_direction[mask] = rand_direction[mask]
         self.steps[mask]            = 0
         self.last_speed[mask]       = 0.0
@@ -441,7 +519,7 @@ class NavigationEnv(gym.Env):
             local = torch.remainder(sample_pts, self.colour_period)
             rgb = self.color_field(local[:, :, 0], local[:, :, 1])
         elif self.colour_mode == "per_wall":
-            rgb = self.wall_colours[wall_idx.clamp(min=0)]
+            rgb = self.wall_attribute(self.wall_colours, wall_idx)
             rgb = torch.where(goal_hit[:, :, None], torch.zeros_like(rgb), rgb)
         elif self.colour_mode == "off":
             rgb = torch.zeros((*wall_idx.shape, 3), dtype=torch.float32, device=self.device)
@@ -449,13 +527,20 @@ class NavigationEnv(gym.Env):
             raise ValueError(f"Unknown colour_mode {self.colour_mode}")
 
         # Cue walls show the episode's cue colour whatever the colour mode
-        cue_hit = self.cue_walls[wall_idx.clamp(min=0)] & (wall_idx >= 0) & ~goal_hit
+        cue_hit = self.wall_attribute(self.cue_walls, wall_idx) & (wall_idx >= 0) & ~goal_hit
         self.cue_visible = cue_hit.any(dim=-1)
         return torch.where(cue_hit[:, :, None], self.cue_colour[:, None, :], rgb)
 
+    def wall_attribute(self, values: torch.Tensor, wall_idx: torch.Tensor) -> torch.Tensor:
+        """Per-wall values (W, ...) shared by every env, or (E, W, ...) with one layout per env -> (E, R, ...) at the hit walls."""
+        idx = wall_idx.clamp(min=0)                                                     # (E, R)
+        if values.dim() == 1 or (values.dim() == 2 and not self.multi_room):
+            return values[idx]
+        return values[torch.arange(idx.shape[0], device=idx.device)[:, None], idx]       # (E, R, ...)
+
     def _egocentric(self, rel: torch.Tensor) -> torch.Tensor:
-        """World offset (E, 2) -> (distance / diagonal, cos, sin) of the bearing relative to the heading."""
-        dist = (torch.norm(rel, dim=-1) / self.diagonal).clamp(0.0, 1.0)
+        """World offset (E, 2) -> (distance / distance_scale, cos, sin) of the bearing relative to the heading."""
+        dist = (torch.norm(rel, dim=-1) / self.distance_scale).clamp(0.0, 1.0)
         bearing = torch.atan2(rel[:, 1], rel[:, 0]) - self.facing_direction
         return torch.stack([dist, torch.cos(bearing), torch.sin(bearing)], dim=-1)
 

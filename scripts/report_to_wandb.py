@@ -18,6 +18,8 @@ behaviour), and only used if the composed storage name points at the saved seed 
         --figures <dir with the PDF's figures> --group report_nov19
 
 Sections: overview, E1, E1b, E2, E2K4, E3, E3T, E4 (see SECTIONS). --videos none skips the rollouts.
+Added Nov 23, after the report: findings (the plan's text of every experiment), E5, E6 (transfer tables, the goal-
+vector diagnostics, the harder-maze calibration and transfer rollouts), E7.
 """
 import sys
 import json
@@ -42,7 +44,7 @@ from utils import create_ppo_agent, create_environment, seed_metric_summary
 from utils.geometry import goal_regions_json
 from utils.rollout_video import FPS, record, room_picture
 from envs import compute_num_rays, compute_proprio_dim
-from scripts.train import run_names
+from scripts.train import run_names, run_room
 
 # Sweeps: (storage folder under --root, timestamp, label used in the panel names, rollout mode).
 # Rollouts "extremes" = best and worst seed of every config (twin rooms, where solved vs unsolved is the result),
@@ -73,12 +75,49 @@ SECTIONS = {
                                                      ("e4_stage2", "20261104133601", "Stage 2", None),
                                                      ("e4_stage3", "20261116094617", "Stage 3", "median")],
            "figures": [("fig-012-020.png", "E4 Stage 2 learning curves of the theme winners, medium_maze and hard_maze")]},
+    # Nov 23: the sections after the supervisor report. Their figures are the sweeps' own plots (Plots/), their text
+    # the plan's (Findings/). Optional keys:
+    #   notes            plan headings whose sections go in as text
+    #   transfer         (sweep, storage timestamp, label): zero-shot transfer results (seed_<s>/transfer/<target>/)
+    #   diagnostics      (sweep, timestamp as typed, label): scripts/goal_vector_diagnostics.py's rows
+    #   tables           (name, CSV under --root)
+    #   transfer_videos  (sweep, storage timestamp, label, training room, condition, seed, target, mode): one agent
+    #                    filmed in a room it never trained in, told the goal or with the goal slot zeroed
+    "findings": {"title": "Findings (plan text, Nov 23)", "sweeps": [], "figures": [],
+                 "notes": ["### E0:", "### E1:", "### E2:", "### E3:", "### E3T:", "### E4:", "### E5:", "### E6:",
+                           "### E7:"]},
+    "E5": {"title": "E5 distance encodings (Stage 0)", "figures": [], "notes": ["### E5:"],
+           "sweeps": [("e5_encodings_pilot", "20261121183613", "E5", "median")],
+           "transfer": [("e5_encodings_pilot", "20261121183613", "E5")]},
+    "E6": {"title": "E6 transfer and the goal vector", "figures": [], "notes": ["### E6:"],
+           "sweeps": [("e6_transfer", "20261121183614", "E6", "median")],
+           "transfer": [("e6_transfer", "20261121183614", "E6 tier 2"), ("e3_information", "20261110205630", "E6 tier 1")],
+           "diagnostics": [("e6_transfer", "20261121_183614", "E6 tier 2"), ("e3_information", "20261110205630", "E6 tier 1")],
+           "tables": [("maze calibration", "e6_transfer/maze_calibration_20261123.csv")],
+           # The goal vector's failure (plan, E6 "Why the goal vector hurts"): a healthy and a stalled seed of the
+           # one-maze LSTM told the goal vector, told and zeroed, against the LSTM told nothing; four_room's MLP, whose
+           # own search beats its homing; and the 16-maze LSTMs in a loop-free maze of the harder tier
+           "transfer_videos": [
+               ("e6_transfer", "20261121183614", "E6", "train_00", "lstm | nothing told", 100, "rooms/medium_maze.json", "told"),
+               ("e6_transfer", "20261121183614", "E6", "train_00", "lstm | ginfo=oracle", 100, "rooms/medium_maze.json", "told"),
+               ("e6_transfer", "20261121183614", "E6", "train_00", "lstm | ginfo=oracle", 100, "rooms/medium_maze.json", "zeroed"),
+               ("e6_transfer", "20261121183614", "E6", "train_00", "lstm | ginfo=oracle", 103, "rooms/medium_maze.json", "told"),
+               ("e6_transfer", "20261121183614", "E6", "train_00", "lstm | ginfo=oracle", 103, "rooms/procgen/train_00.json", "told"),
+               ("e3_information", "20261110205630", "E3", "four_room", "mlp | nothing told", 102, "rooms/procgen/test_00.json", "told"),
+               ("e3_information", "20261110205630", "E3", "four_room", "mlp | ginfo=oracle", 102, "rooms/procgen/test_00.json", "told"),
+               ("e3_information", "20261110205630", "E3", "four_room", "mlp | ginfo=oracle", 102, "rooms/procgen/test_00.json", "zeroed"),
+               ("e6_transfer", "20261121183614", "E6", "set-procgen-train_N", "lstm | nothing told", 100, "rooms/procgen/perfect15x6_00.json", "told"),
+               ("e6_transfer", "20261121183614", "E6", "set-procgen-train_N", "lstm | ginfo=oracle", 100, "rooms/procgen/perfect15x6_00.json", "told")]},
+    "E7": {"title": "E7 distance and depth aux", "figures": [], "notes": ["### E7:"],
+           "sweeps": [("e7_distance_depth", "20261122091203", "E7", "median")]},
 }
+PLAN = ROOT_DIR / "reports" / "Final paper and experiment plan.md"
+TRANSFER_STEPS = 4096   # the transfer budget of E6 (scripts/transfer_eval.py)
 
 # Keys of the storage-name fields (train.run_names / variant_name), to split a folder name into its settings
 NAME_KEYS = ["encoder", "backbone", "frame_stack", "grid_cell", "gc", "auxiliary_head", "ah", "bptt", "colour", "goal",
              "ginfo", "pinfo", "ggrid", "fov", "act", "cpen", "gamma", "ep", "mask", "width", "lr", "aux", "depth",
-             "layers", "jshape", "cue", "ph", "modact", "mb", "bs"]
+             "layers", "jshape", "cue", "ph", "modact", "range", "denc", "mb", "bs"]
 SPLIT = re.compile(r"_(?=(?:" + "|".join(NAME_KEYS) + r"):)")
 SOLVED = 0.9                    # diagnostics success that counts a twin-room seed as solved (plan, E2)
 # Categorical line colours in this fixed order (dataviz reference palette, light surface): every adjacent pair passes
@@ -189,20 +228,25 @@ def padded(curves: list) -> np.ndarray:
 
 def index_overrides(root: Path, sweep: str, timestamp: str) -> dict:
     """(room, storage name, seed) -> Hydra overrides of every training run of the sweep that saved them."""
+    # The saved overrides hold the timestamp without the sweep's underscore (20261121_183613 -> 20261121183613), so
+    # either spelling matches
+    digits = str(timestamp).replace("_", "")
+    keys = {f"timestamp={timestamp}", f"timestamp={digits}"}
     files = list((root / sweep).glob("**/.hydra/overrides.yaml"))
     home = Path.home() / "semproj-rl-comparison" / "multirun"
     if home.is_dir():
-        files += [f for f in home.glob("**/.hydra/overrides.yaml") if f"timestamp={timestamp}" in f.read_text()]
+        files += [f for f in home.glob("**/.hydra/overrides.yaml") if any(k in f.read_text() for k in keys)]
     index = {}
     for path in files:
         overrides = yaml.safe_load(path.read_text())
         # Training runs only: the diagnostics' multiruns save the same overrides without a seed
-        if f"timestamp={timestamp}" not in overrides or not any(o.startswith("seed=") for o in overrides) \
+        if not keys & set(overrides) or not any(o.startswith("seed=") for o in overrides) \
                 or any(o.startswith("+diagnostics") for o in overrides):
             continue
         cfg = compose(config_name="base", overrides=overrides)
         _, storage_name = run_names(cfg)
-        index[(Path(cfg.env.room_path).stem, storage_name, int(cfg.seed))] = overrides
+        # The room folder train.py saved under: the room's name, or set-<dir>-<pattern> for a room_set (E6)
+        index[(run_room(cfg), storage_name, int(cfg.seed))] = overrides
     return index
 
 def load_agent(overrides: list, checkpoint: Path):
@@ -338,6 +382,9 @@ def curve_figure(title: str, entries: list, mode: str, keys: list, chance: float
 def log_sweep(run, root: Path, sweep: str, timestamp: str, label: str, videos: str, video_dir: Path, args):
     rooms = load_seeds(root, sweep, timestamp)
     print(f"[report] {label}: {sum(len(s) for r in rooms.values() for s in r.values())} seeds in {len(rooms)} rooms")
+    # The plots evaluate_metrics.py saved for the whole sweep (IQM bars, mean-of-means curves)
+    for plot in sorted((root / sweep / "eval_metrics" / timestamp).glob("*.png")):
+        run.log({f"Plots/{label} {plot.stem}": wandb.Image(str(plot), caption=f"{label}: {plot.stem}")})
     index = index_overrides(root, sweep, timestamp) if videos and args.videos != "none" else {}
     seed_rows, config_rows = [], []
     # One colour per config across every room of the sweep. Rooms with the same configs share a layout; the sweeps
@@ -387,6 +434,8 @@ def log_sweep(run, root: Path, sweep: str, timestamp: str, label: str, videos: s
                     break
                 checkpoint = root / sweep / "models" / timestamp / room / name / f"seed_{seed}" / "best.pt"
                 overrides = index.get((room, name, seed))
+                if room.startswith("set-"):   # a room_set run (E6) has no one room to draw, see transfer_videos
+                    break
                 if overrides is None or not checkpoint.is_file():
                     print(f"[report] no {'overrides' if overrides is None else 'checkpoint'} for {room}/{labels[name]}/seed_{seed}, skipping its video")
                     continue
@@ -403,6 +452,163 @@ def log_sweep(run, root: Path, sweep: str, timestamp: str, label: str, videos: s
                 run.log({key: wandb.Video(str(path), format="mp4", caption=caption)})
                 print(f"[report] video {key}: {len(frames)} frames, {caption}")
     return seed_rows, config_rows
+
+
+# ---------- findings after the report (Nov 23) ----------
+
+NOTES_STYLE = ("<style>body{font-family:Inter,DejaVu Sans,Arial,sans-serif;font-size:13px;color:#0b0b0b;max-width:980px}"
+               "table{border-collapse:collapse;margin:6px 0}th,td{border:1px solid #e6e6e3;padding:2px 6px}"
+               "th{background:#f3f3f1}code{background:#f3f3f1;padding:0 2px}</style>")
+
+def plan_notes(heading: str):
+    """One section of the plan (from its heading to the next heading of the same or a higher level) as HTML."""
+    import markdown
+    text = PLAN.read_text()
+    start = text.find("\n" + heading)
+    if start < 0:
+        return None
+    ends = [i for i in (text.find("\n### ", start + 1), text.find("\n## ", start + 1)) if i > 0]
+    section = text[start: min(ends) if ends else len(text)]
+    return NOTES_STYLE + markdown.markdown(section, extensions=["tables"])
+
+def maze_family(target: str) -> str:
+    """Numbered layouts of one generator tier share a row (test_03 -> test, perfect15x6_00 -> perfect15x6)."""
+    family = re.fullmatch(r"(.+)_\d\d", target)
+    return family.group(1) if family and not target.startswith("train_") else target
+
+def transfer_rows(root: Path, sweep: str, timestamp: str, label: str):
+    """
+    Per target and per maze family (the mean over its layouts, per seed first): mean CR / SPL over seeds with the
+    standard error of the seed means, from every seed's transfer/<target>/{cr,spl}_values.npy.
+    """
+    from scripts.transfer_eval import condition, load_result   # transfer_eval imports this module, so not at the top
+    results = {}   # (room, condition, target) -> {seed: (CR, SPL)}
+    for path in sorted((root / sweep / "eval_metrics" / timestamp).glob("*/*/seed_*/transfer/*/cr_values.npy")):
+        result = load_result(path.parent)
+        if result is None:
+            continue
+        seed_dir = path.parents[2]
+        key = (seed_dir.parents[1].name, condition(seed_dir.parent.name), path.parent.name)
+        results.setdefault(key, {})[seed_dir.name] = (float(result[0].mean()), float(result[1].mean()))
+    families = {}  # (room, condition, family) -> {seed: [(CR, SPL) per layout]}
+    for (room, cond, target), seeds in results.items():
+        for seed, value in seeds.items():
+            families.setdefault((room, cond, maze_family(target)), {}).setdefault(seed, []).append(value)
+    def stats(values):
+        v = np.array(values)                                                              # (seeds, 2)
+        se = v.std(axis=0, ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.zeros(2)
+        return [len(v), round(float(v[:, 0].mean()), 1), round(float(se[0]), 1), round(float(v[:, 1].mean()), 3),
+                round(float(se[1]), 3)]
+    per_target = [[label, *key, *stats(list(seeds.values()))] for key, seeds in sorted(results.items())]
+    per_family = [[label, *key, len(next(iter(seeds.values()))), *stats([np.mean(v, axis=0) for v in seeds.values()])]
+                  for key, seeds in sorted(families.items())]
+    return per_target, per_family
+
+def csv_rows(paths):
+    """(header, rows) of CSV files with one header, numbers as floats."""
+    import csv
+    header, rows = None, []
+    for path in paths:
+        with open(path) as f:
+            reader = csv.reader(f)
+            header = next(reader, header)
+            for row in reader:
+                rows.append([float(v) if re.fullmatch(r"-?[\d.]+(e-?\d+)?|nan", v) else v for v in row])
+    return header, rows
+
+def diagnostics_rows(root: Path, sweep: str, timestamp: str, label: str):
+    """scripts/goal_vector_diagnostics.py's rows, and their means per training room, condition, maze family, mode."""
+    header, rows = csv_rows(sorted((root / sweep / f"goal_diagnostics_{timestamp}").glob("shard_*.csv")))
+    if header is None:
+        return None, [], []
+    col = {k: i for i, k in enumerate(header)}
+    measures = [k for k in header if k not in ("train room", "condition", "seed", "target", "mode", "episodes")]
+    groups = {}
+    for r in rows:
+        key = (r[col["train room"]], r[col["condition"]], maze_family(r[col["target"]]), r[col["mode"]])
+        groups.setdefault(key, []).append(r)
+    grouped = [[label, *key, len({r[col["seed"]] for r in rs}),
+                *[round(float(np.nanmean([r[col[m]] for r in rs])), 3)
+                  if not all(np.isnan(r[col[m]]) for r in rs) else None for m in measures]]
+               for key, rs in sorted(groups.items())]
+    return ["sweep", "train room", "condition", "target", "mode", "seeds"] + measures, grouped, \
+        (["sweep"] + header, [[label] + r for r in rows])
+
+def log_transfer_videos(run, root: Path, specs: list, video_dir: Path, args):
+    """Each spec's agent filmed in its target room with its training sensor (utils/transfer.py), as transfer_eval scores it."""
+    from scripts.transfer_eval import condition
+    from utils.transfer import training_range, transfer_cfg
+    indexes = {}
+    for sweep, timestamp, label, room, cond, seed, target, mode in specs:
+        if args.max_videos is not None and len(list(video_dir.glob("*.mp4"))) >= args.max_videos:
+            break
+        if (sweep, timestamp) not in indexes:
+            indexes[(sweep, timestamp)] = index_overrides(root, sweep, timestamp)
+        match = [(name, o) for (r, name, s), o in indexes[(sweep, timestamp)].items()
+                 if r == room and s == seed and condition(name) == cond]
+        checkpoint = root / sweep / "models" / timestamp / room / match[0][0] / f"seed_{seed}" / "best.pt" if match else None
+        if len(match) != 1 or not checkpoint.is_file():
+            print(f"[report] {len(match)} runs of {room} / {cond} / seed {seed} in {sweep}, skipping its transfer video")
+            continue
+        name, overrides = match[0]
+        cfg, agent, _ = load_agent(overrides, checkpoint)
+        num_rays = compute_num_rays(cfg.env.fov, cfg.env.ray_density)
+        target_path = str(ROOT_DIR / target)
+        env = create_environment(cfg=transfer_cfg(cfg, target_path, training_range(cfg), TRANSFER_STEPS), agent=agent,
+                                 num_rays=num_rays, ray_dim=np.array([cfg.env.ray_encoding, num_rays]), num_envs=1,
+                                 device="cpu")
+        if mode == "zeroed":   # the goal slot reads what an agent told nothing sees (plan, E6 "Why the goal vector hurts")
+            env.unwrapped.goal_info = "none"
+        told = {"told": "", "zeroed": ", goal slot zeroed"}[mode]
+        title = f"{label} {room} -> {Path(target).stem}: {cond}{told}"[:70]
+        frames, outcomes = record(agent, env, target_path, cfg.backbone.name != "mlp", title)
+        path = video_dir / f"transfer_{label}_{room}_{Path(target).stem}_{len(list(video_dir.glob('*.mp4')))}_{seed}.mp4"
+        import imageio
+        imageio.mimsave(str(path), frames, fps=FPS, macro_block_size=16)
+        caption = f"Trained in {room}, {cond}{told}, seed {seed}, zero-shot in {Path(target).stem}. " + "; ".join(outcomes)
+        key = f"Transfer rollouts/{label} {room} -> {Path(target).stem}/{cond}{told} s{seed}"[:150]
+        run.log({key: wandb.Video(str(path), format="mp4", caption=caption)})
+        print(f"[report] video {key}: {len(frames)} frames, {caption}")
+
+def log_findings(run, root: Path, section: dict, video_dir: Path, args):
+    """The optional keys of a section (see SECTIONS): plan text, transfer and diagnostics tables, CSVs, transfer videos."""
+    for heading in section.get("notes", []):
+        html = plan_notes(heading)
+        if html is None:
+            print(f"[report] plan heading {heading!r} not found")
+            continue
+        run.log({f"Findings/{heading.strip('# :')}": wandb.Html(html)})
+    target_rows, family_rows = [], []
+    for sweep, timestamp, label in section.get("transfer", []):
+        per_target, per_family = transfer_rows(root, sweep, timestamp, label)
+        target_rows += per_target
+        family_rows += per_family
+        print(f"[report] {label}: {len(per_target)} transfer rows")
+    if target_rows:
+        stats = ["seeds", "CR mean", "CR se", "SPL mean", "SPL se"]
+        run.log({"Tables/transfer per target": wandb.Table(columns=["sweep", "train room", "condition", "target"] + stats,
+                                                           data=target_rows),
+                 "Tables/transfer per maze family": wandb.Table(
+                     columns=["sweep", "train room", "condition", "target", "layouts"] + stats, data=family_rows)})
+    grouped_rows, raw = [], None
+    for sweep, timestamp, label in section.get("diagnostics", []):
+        columns, grouped, rows = diagnostics_rows(root, sweep, timestamp, label)
+        if columns is None:
+            print(f"[report] no goal diagnostics for {sweep} {timestamp}")
+            continue
+        grouped_rows += grouped
+        raw = (rows[0], (raw[1] if raw else []) + rows[1])
+    if grouped_rows:
+        run.log({"Tables/goal diagnostics": wandb.Table(columns=columns, data=grouped_rows),
+                 "Tables/goal diagnostics per seed and target": wandb.Table(columns=raw[0], data=raw[1])})
+    for name, path in section.get("tables", []):
+        if (root / path).is_file():
+            header, rows = csv_rows([root / path])
+            run.log({f"Tables/{name}": wandb.Table(columns=header, data=rows)})
+        else:
+            print(f"[report] table {root / path} missing")
+    if section.get("transfer_videos") and args.videos != "none":
+        log_transfer_videos(run, root, section["transfer_videos"], video_dir, args)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -451,6 +657,7 @@ def main():
                                                             f"solved (>= {SOLVED})", "storage name"], data=config_rows),
                      "Tables/seeds": wandb.Table(columns=["sweep", "room", "config", "seed", "AUC", "final eval success",
                                                           "diagnostics success", "storage name"], data=seed_rows)})
+        log_findings(run, root, section, video_dir, args)
         print(f"[report] {args.section} done: {run.url}")
 
 

@@ -35,6 +35,10 @@ This turns the project from "which configuration wins" (a leaderboard, which rev
 | H6 | Perception, capacity, action and reward choices rank consistently from easy to hard rooms; memory and aux-loss choices don't | E4 |
 | H7 | Memory gain grows with a room's perceptual aliasing score and as the field of view narrows | E1a, E1b |
 | H8 | In the twin rooms, being told the cue replaces memory only as far as the gap between two tellings fits the agent's memory: the MLP solves only when told every step, FS16 when told at least every 16 steps, the LSTM at every rate. Being told the goal also replaces it; being told the position doesn't (added Nov 11, after E3 found no memory gap) | E3T |
+| H9 | Re-encoding the ray distances in another basis (multi-scale sinusoids, Fourier features) keeps the information, so it can change learning speed but not a backbone's memory horizon in the twin rooms. Under PPO with a shared actor-critic trunk the expected speed-up is small or null (proposed Nov 20) | E5 |
+| H10 | A grid code of the ray hit points' world coordinates adds information (the agent's position can be decoded from it), so it behaves like being told the position: no gain in the floorplans, no cue memory in the twin rooms, unless a memoryless agent learns to store the cue in its pose (proposed Nov 20) | E5 |
+| H11 | A policy trained on many procedural layouts transfers zero-shot to held-out layouts and to the hand-made rooms; one trained on a single layout transfers much less (supervisor, Nov 20) | E6 |
+| H12 | Being told the goal (goal vector, or grid codes of agent and goal) narrows the transfer gap, because a told policy needs no layout-specific search. Against it: the goal vector points through walls, so a policy that learned to follow it in one layout can get stuck behind walls in another (supervisor, Nov 20) | E6 |
 
 Negative outcomes are publishable too (ICBINB-style workshops reward them), as long as each test is clean.
 
@@ -47,6 +51,7 @@ Negative outcomes are publishable too (ICBINB-style workshops reward them), as l
   - success rate;
   - **SPL** = success × shortest / max(actual, shortest) (Anderson et al. 2018), replacing normalised path length;
   - **nDTW** = exp(−DTW / (|R| · d_th)) (Ilharco et al. 2019, "General Evaluation for Instruction Conditioned Navigation"), with d_th the success radius and |R| the number of reference points. It is a published normalisation and needs no random-walk baseline.
+  - DTW, nDTW and NPL score every goal-reaching episode of the same CR runs as SPL (one mean per run). Until Nov 22 they scored the first 10 of 256 parallel episodes to reach the goal, so the quickest and straightest ones, which biased them towards the shortest path. Sweeps scored before then are rescored from best.pt (`scripts/revisit_eval.sh`; done or queued for E1, E4 Stage 3 and e4_lc_routing). Their earlier DTW, nDTW and NPL values are not comparable with the new ones.
 - **Evaluation scheme:** keep your supervisor's 10 eval runs × 10 episodes per seed, and report per-seed means and standard errors as asked. In the paper, state that the **statistical unit is the training seed**, not the eval repeat.
 - **Aggregation:** IQM with stratified-bootstrap 95% CIs, performance profiles and probability of improvement (rliable). Main-figure claims use Welch's t at α = 0.01 with Holm correction.
 - **Recurrent backbone rule (pre-register it):** LSTM is the default recurrent backbone everywhere. GRU always runs in E2, the one task where memory is guaranteed to matter, as a head-to-head check. Elsewhere, GRU runs on a room or condition **only if** LSTM's IQM is below MLP's there, or below the leader in E3, with non-overlapping CIs. Every triggered case is reported, whatever the outcome, as a robustness check. Never report "recurrent = best of LSTM and GRU", because that gives recurrence a second chance only where it lost.
@@ -524,6 +529,32 @@ Stage 2 base: **CNN encoder, FOV 180°, continuous, collision penalty 0.01, widt
 
 **Collapse test (`scripts/e4_aux_collapse.sh`, 6 runs, medium_maze, seeds 100–102, mean AUC).** Each change alone removes the collapse. Stage 2 at penalty 0.01 and coefficient 1.0 scores 0.15 (0.44 / 0.00 / 0.00). Penalty 0 at coefficient 1.0 scores 0.52 (0.72 / 0.56 / 0.28). Coefficient 0.1 at penalty 0.01 scores 0.60 (0.77 / 0.28 / 0.76), level with CNN + LSTM without aux on the same seeds (0.59). Every run of both arms reaches 0.90–1.00 eval success. So the stopping needs both the collision penalty and an aux loss that dominates the shared features. The paper reports it as that interaction, not as an effect of loop closure. At a coefficient that doesn't swamp the task loss, loop closure neither helps nor hurts the CNN + LSTM here. That's 3 seeds on one room, a diagnostic and not a result.
 
+**Loop closure gradient routing (`scripts/e4_lc_routing.sh`, launched Nov 20, timestamp 20261120152216, 30 runs, medium_maze, CNN + LSTM, penalty 0.01, seeds 100–104).** The supervisor's rule is that loop closure should train the LSTM only. Mirowski et al. 2017 send it into the encoder too, and so did every earlier aux run (`reports/Loop closure auxiliary loss gradients.md`). `head.auxiliary_head.loop_closure_grad` now sets the routing:
+- `full`: head + LSTM + encoder, the default and the earlier behaviour.
+- `backbone`: head + LSTM, the same LSTM gradient as `full` but none on the encoder.
+- `probe`: head only, on the detached LSTM output.
+
+The actor and critic never get a loop closure gradient: they are sibling heads on the LSTM output. Results, as padded AUC IQM [95% bootstrap CI] over 5 seeds:
+
+| Arm | IQM [95% CI] | Notes |
+|---|---|---|
+| no aux | 0.70 [0.43, 0.89] | 3 finished seeds 0.78–0.90; seeds 100/101 slow, 0.45 / 0.42 |
+| full, coefficient 1.0 | 0.00 [0.00, 0.01] | 5/5 stopped moving: zero-speed fraction 0.89–1.00, eval success 0 by iteration ~300 |
+| full, coefficient 0.1 | 0.77 [0.43, 0.81] | |
+| backbone, coefficient 1.0 | 0.83 [0.74, 0.87] | 5/5 solve |
+| backbone, coefficient 0.1 | 0.85 [0.68, 0.91] | |
+| probe | 0.85 [0.79, 0.89] | |
+
+What the runs show:
+- **The encoder path causes the collapse.** At coefficient 1.0, blocking only the encoder path removes it in all 5 seeds, while the LSTM still gets the same aux gradient. So it is the aux loss reshaping the shared CNN features, not aux dominance inside the LSTM. This was the open question of the report.
+- **Loop closure doesn't help.** No aux arm beats no aux; every CI overlaps it.
+- **The cross-check holds.** Full routing at 0.1 gives 0.77 / 0.25 / 0.76 on seeds 100–102, against 0.77 / 0.28 / 0.76 in the collapse test. Full routing at 1.0 matches Stage 2's 9/10 stopped runs.
+
+Caveats:
+- **9 runs were killed.** A home `Disk quota exceeded` on Euler at 07:39 on Nov 21 killed every run still going: all 5 of full 1.0, no-aux seeds 100–101, and seed 101 of full 0.1 and backbone 0.1. The final `evaluate_metrics.py` failed the same way. All 9 rerun at the same storage and timestamp (`scripts/e4_lc_routing_rerun.sh`, launcher job 21857763, Nov 21), and the table gets replaced when they finish. Until then their AUC above is rebuilt from the W&B success curve, padded with the last value as in `log_eval_auc`. For the 21 finished runs the rebuild matches `Metrics/AUC` exactly. For the killed ones it is an estimate: the collapsed runs were at 0, the no-aux ones at 0.82–0.94 success after 150 of 200 evals.
+- **The arms ran on two code versions.** Jobs that started after another session's E5/E6 sync to Euler on Nov 20 ran the newer code, which keeps defaults unchanged.
+- **Not pre-registered.** This is an exploratory ablation, reported as such.
+
 **Stage 3 configs (frozen Nov 16, before launch; `scripts/e4_stage3.sh`, seeds 1000–1009, medium_maze + hard_maze, 100 runs).** Only the action theme's leader (discrete 3) differs from Stage 2's base. The encoder (CNN), reward (collision penalty 0.01), capacity (width 64), FOV (180°) and memory (MLP backbone) leaders are the base itself, and no aux level beat its reference. So "leave one theme out" reverts a theme to Stage 1's value, and the capacity, FOV, memory and aux themes have nothing to leave out.
 
 | Config | Encoder | Action | Collision penalty | Role |
@@ -556,9 +587,159 @@ All stages use 4096-step episodes and gamma 0.999. Stages 1 and 2 share medium_m
 
 **Output:** Figure 2 (right), effect of each theme with confidence intervals by tier, and the τ between tiers (H6). The "how few parameters" and "aux vs width" results come from Theme E.
 
-### Stretch (only if slots are idle)
+### E5: Observation encodings ("perceive", how it is seen) — about 90 runs (proposed Nov 20; Stage 0 done Nov 22)
 
-- **Held-out layouts:** train on 4 or 16 procedurally varied four-room layouts and test on unseen ones, comparing I0 / P1 / P3. This is the cleanest test for H5 and the most relevant for Arxitect.
+**Status (Nov 20).** The supervisor asked for it (point 4, "Fourier transform on the observation"). Implemented as `observation.distance_encoding` (`kind` none / sinusoid / rff / linear, `bands`, `min_wavelength` 0.05, `max_wavelength` 2.0, `sigma`, `seed`) in `models/embeddings/ray_encoding.py`. It is applied inside the embedding after `masked_channels`, so the env and the buffers keep 7 channels. Storage suffix `_denc:sin8` / `rff8s2` / `lin8`, only when on. The hit-point grid code (H10) isn't implemented yet. Stage 0 was launched with 6 conditions instead of 4 (`scripts/e5_encodings_pilot.sh`, 12 runs; relaunched Nov 21 as launcher job 21858507 after the Nov 20 launch, job 21684983, died on the full scratch): raw, linear lift 8, sinusoid 4 and 8, RFF 8 at σ 2 and 8. The two controls are there because no MLP-encoder run of these exact settings exists at seeds 0–1. Every run is also scored zero-shot on C_maze, hard_maze and the held-out procedural mazes (E6's `env.transfer.rooms`), which is the held-out-floorplan measurement below.
+
+**Stage 0 results (Nov 22, seeds 0–1, screening only).** MLP encoder + MLP backbone on medium_maze (timestamp 20261121_183613). Mean over the 2 seeds, CR in %. Held-out is the mean CR over the 8 held-out procedural mazes. Transfer runs at 4096 steps with the training sensor.
+
+| Encoding | AUC | CR medium_maze | SPL medium_maze | CR held-out mazes | SPL held-out | CR C_maze | CR hard_maze |
+|---|---|---|---|---|---|---|---|
+| raw | 0.759 ± 0.074 | 96.0 | 0.48 | 94.6 | 0.51 | 99.0 | 56.5 |
+| linear lift 8 | 0.519 ± 0.017 | 75.5 | 0.33 | 91.6 | 0.41 | 93.0 | 32.0 |
+| sinusoid 4 | **0.873 ± 0.036** | 100.0 | 0.40 | 94.8 | 0.40 | 88.5 | 76.5 |
+| sinusoid 8 | 0.769 ± 0.051 | 99.5 | 0.39 | 94.2 | 0.45 | 100.0 | 84.0 |
+| RFF 8, σ 2 | 0.778 ± 0.003 | 99.0 | 0.51 | 94.4 | 0.47 | 99.0 | 66.5 |
+| RFF 8, σ 8 | 0.742 ± 0.074 | 97.5 | 0.37 | 88.4 | 0.35 | 98.5 | 43.0 |
+
+- **Sinusoid 4 goes to Stage 1 as "best sinusoid".** It is the only encoding above raw at two seeds (+0.11 AUC). Sinusoid 8 and both RFF widths are within raw's seed spread.
+- **The gain isn't extra channels.** The learned linear lift to the same 8 channels is the worst arm (0.52), so whatever sinusoid 4 adds comes from the basis.
+- **The held-out mazes don't separate the encodings** (88–95% everywhere): they are near ceiling, see E6. hard_maze does. Both sinusoids transfer to it better than raw (77 / 84 vs 57%, seed SE 4–8 points), which H9 didn't predict. Stage 1 trains in hard_maze, so it should score transfer to medium_maze and C_maze to keep this measurement.
+- **Sinusoids reach the goal more often, by longer paths.** SPL is 0.39–0.40 against raw's 0.48 in medium_maze, and 0.40–0.45 against 0.51 in the held-out mazes.
+
+Two screening seeds, not a result.
+
+E1 varied *what* the agent perceives (colour place code, FOV). E5 varies *how*: the same rays in another basis, and as a control, the rays' hit points as a world-frame grid code. Literature check: `reports/Observation encodings for RL navigation.md`.
+
+**Why it's open.** Banino et al. 2018 and the spatial-semantic-pointer RL papers (Komer 2020, Bartlett 2022/2023, EDEN 2025) grid-code the agent's *own* position, and the goal's; vision only corrects the self-position code. No RL paper feeds sinusoidal, grid or SSP codes of ray distances or hit points into a policy. The closest precedent, SSP-SLAM (Dumont et al. 2023), builds the allocentric landmark code for mapping, not control. Fourier input features in RL (Yang 2022, Li & Pathak 2021) help mostly through the *critic* in off-policy SAC; Li & Pathak's PPO runs showed no consistent gain. Our PPO agent feeds one trunk output to both heads (`evaluate_actions`, `algorithms/ppo.py`), so a critic-only encoding needs a separate critic trunk.
+
+**Two kinds of encoding, kept apart in every figure:**
+- *Information-preserving* (egocentric): each ray's distance (channel 3) re-encoded as K log-spaced sinusoid bands plus the raw value (Gyenes et al. 2026 style: λ_max ≥ 2 × the maximum normalised distance, λ_min about a door width relative to the ray range), or as Gaussian random Fourier features of the same width. Memory length is a property of the observation stream (Ni et al. 2023), so this can't change the task's memory demand; any effect is learnability.
+- *Information-adding* (allocentric): a grid code (the E3 P3 code) of each hit point's world coordinates. Together with the distances and fixed ray angles it encodes the agent's position, so it is "being told the position" passed through perception. The Perlin colour is a 3-channel, low-frequency version of the same thing, and it didn't matter in E1.
+- *Control:* a learned linear 1×1 lift of the distance to the same 2K channels, which separates "more input channels" from "sinusoidal basis".
+
+| Stage | Question | Conditions | Seeds | Runs |
+|---|---|---|---|---|
+| 0 Pilot | Which bands to carry forward | medium_maze, MLP encoder + MLP backbone; sinusoids K ∈ {4, 8}, RFF σ ∈ {low, high} | 0–1 (screening) | 8 |
+| 1 Learning speed | Does a change of basis speed up learning where perception limits it? | hard_maze, E4 Stage 2 base settings (continuous, collision penalty 0.01, width 64); {raw, linear lift, best sinusoid, hit-point grid code} × {MLP, CNN encoder}, MLP backbone; raw rerun at the same commit | 100–104 | 40 |
+| 2 Memory horizon (H9) | Does any encoding move the BPTT-set horizon? | twin rooms L = 64 (LSTM-BPTT16 at 3/5, its transition; FS16 at chance), E2 settings; {raw, best sinusoid, hit-point grid code} × {LSTM-BPTT16, FS16} | 100–104 | 30 |
+| 2b External memory (H10) | Does a precise position code let a memoryless agent store the cue in its pose? | same room and encodings, MLP backbone | 100–102 | 9 |
+
+**Measurements:** success AUC IQM with bootstrap CIs (primary), value loss and explained variance (the mechanism the literature points to), success on held-out floorplans from the saved checkpoints (where lidar encodings showed their effects in NavRep), the E2 diagnostics on every twin-room seed, and a linear probe decoding the agent's xy from the encoder features under raw vs hit-point code, which measures the position leak instead of asserting it. Optional: the hit-point code with a random world-frame offset and rotation per episode, and a critic-only arm with a separate critic trunk (5–10 runs).
+
+**Predictions (pre-register before Stage 1):** H9 sinusoids at most a small AUC gain in Stage 1, mostly for the MLP encoder, and an unchanged horizon in Stage 2. H10 hit-point code ≈ raw in Stage 1 (like E3's position slots), unchanged horizon in Stage 2, MLP at chance in 2b unless the probe and pose diagnostics show stored cues. A flat horizon across encodings supports the paper's main claim that the BPTT window, not the input format, sets the memory horizon.
+
+**Implementation:** the distance encodings and the lift go in the ray embeddings (`models/embeddings/simple.py`, `frame_stack.py`), so env and buffers stay unchanged. The hit-point code goes in the env (hit points exist only there), reusing `NavigationEnv.grid_code` on (E, R, 2) and growing `ray_encoding`, so `ray_dim` and the buffers follow. New knobs need defaults that reproduce today's behaviour, a storage suffix in `variant_name` and W&B tags. Cut order if slots run short: Stage 1's hit-point arm first (E3 and E1 already predict it), then Stage 2b.
+
+**Timing:** to make the mid-December figure freeze, launch the Stage 0 pilot by about Nov 26 and Stages 1–2 by early December. Otherwise E5 goes to the semester report.
+
+### E6: Transfer to unseen layouts, told the goal or not — 50 runs + evaluation of E3's checkpoints (supervisor, Nov 20; done Nov 22)
+
+The supervisor's points 2 ("transfer environment test") and 3 ("transfer with and without goal encoding"). It replaces the stretch item "held-out layouts". Every agent so far trained and was scored in one room, so none of the results says whether a policy learned to navigate or learned that room.
+
+**What a room changes about the observation.** With `range_type: diagonal` a normalised distance is a fraction of *that* room's diagonal, so moving an agent to a room of another size rescales every distance and the goal distance of the information slots. Transfer therefore always runs with the training sensor: `range_type: fixed` at `max_range` world units (the training room's diagonal for runs trained with the old setting). Colour stays off, so the Perlin place code (E1) can't carry a room's identity. Starts and goals are random in the targets.
+
+**Implementation.**
+- `env.room_set`: a glob of room JSONs, one layout per env, redrawn every episode. Walls are padded to the longest layout with a validity mask in `RayCast.set_walls`, and each layout has its own spawn sampler and goals.
+- `env.transfer.rooms` / `max_steps`: train.py scores best.pt zero-shot in each target into `eval_metrics/.../seed_<s>/transfer/<room>/{cr,spl}_values.npy` (`utils/transfer.py`, one batch of 10 × 10 episodes, seeded per target).
+- `scripts/transfer_eval.py`: the same for a finished sweep's checkpoints, plus `--summary` for the table.
+- `scripts/generate_mazes.py`: 6 × 4-cell braided mazes (600 × 400 units). 16 training layouts (seeds 0–15) and 8 held-out ones (seeds from 1000, duplicates of training layouts skipped) in `rooms/procgen/`.
+- Tests: `tests/test_transfer_and_encodings.py`. Every env of a several-layout env sees exactly what a one-room env of its layout sees.
+
+| Tier | Question | Conditions | Seeds | Runs |
+|---|---|---|---|---|
+| 1 Zero-shot from one room | Does a policy trained in one hand-made room work elsewhere, told the goal or not? | E3's checkpoints (four_room, C_maze; all 9 information conditions × MLP / LSTM), scored on four_room, C_maze, medium_maze, hard_maze, cross_room and the 8 held-out mazes | 100–104 | 0 new (180 checkpoints, `scripts/e6_transfer_eval.sh`, 12 shards, jobs 21858511–22, summary 21858524 (Nov 21 relaunch)) |
+| 2 Layout diversity × goal told | Does training on many layouts transfer, and does telling the goal change that? | trained on 16 mazes {nothing, goal vector (oracle), grid codes of agent + goal} or on 1 maze {nothing, goal vector}, × {MLP, LSTM} | 100–104 | 50 (`scripts/e6_transfer.sh`, launcher job 21858508 (Nov 21 relaunch)) |
+
+Tier 2 settings are as E3 (random goals, colour off, `reserve_info_slots`, goal radius 16, γ 0.999, learning rates 1e-4 / 3e-4). Episodes are 2048 steps in training and 4096 in the targets. The fixed range is 1000 units, larger than every maze's diagonal (721) and about C_maze's (943).
+
+**Measurements:** CR and SPL per target, with the training room or set as the in-distribution reference. Transfer gap = in-distribution CR − held-out CR, by condition. The hand-made rooms are out of distribution in size and corridor width, and the held-out mazes are in distribution.
+
+**First look (Nov 20, one seed, timing check only).** C_maze LSTM seed 100: told nothing scores 100 / 100 / 97% CR on C_maze / four_room / held-out maze 0; with the goal vector, 90 / 99 / 78%. So a random-goal agent that wasn't told the goal already searches in a way that carries over, and the goal-vector agent loses more in the new maze, as H12's counter-argument predicts. One seed, not a result.
+
+**Relaunch (Nov 21).** Scratch hit its 2.70 TB hard quota on Nov 20–21 (other projects' data, semproj itself is 19 GB): the E5, E6 and E7 launchers died before submitting, and 5 tier-1 shards and the summary failed, leaving 5 empty result files. `scripts/transfer_eval.py` now redoes unreadable results and skips finished ones. Everything was relaunched on Nov 21 on the uv venv `~/venvs/semproj` (miniforge3 removed; every `scripts/*.sh` switched, pinned by `requirements.txt`), after a 2-iteration submitit test of MLP and LSTM on the maze set with the distance encoding and transfer scoring: E5 21858507, E6 21858508, E7 21858510, tier-1 shards 21858511–22 and summary 21858524.
+
+**Results (Nov 22, seeds 100–104).** Both tiers are complete: tier 2 has 50 of 50 runs (timestamp 20261121_183614), tier 1 has 180 checkpoints × 13 targets (`e3_information/transfer_20261110205630.csv`). CR is in %, the mean over 5 seeds. Held-out is the mean over the 8 held-out mazes. The seed SE is 0.2–5 points on a held-out maze (8–13 for the one-maze LSTM told the goal vector) and 3–15 points in medium_maze and hard_maze.
+
+*Tier 2, trained on the mazes.* "Grid codes" means the agent and goal grid codes (`pinfo=grid`, `goal_grid`).
+
+| Trained on | Backbone | Told | AUC | CR train | CR held-out | SPL held-out | four_room | C_maze | medium_maze | hard_maze |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 16 mazes | MLP | nothing | 0.939 | 97.0 | 98.4 | 0.48 | 97.6 | 100.0 | 69.4 | 62.4 |
+| 16 mazes | MLP | goal vector | 0.922 | 97.6 | 96.6 | 0.57 | 99.8 | 99.8 | 61.0 | 55.6 |
+| 16 mazes | MLP | grid codes | 0.944 | 97.0 | 96.3 | 0.48 | 97.4 | 99.0 | 64.0 | 60.2 |
+| 16 mazes | LSTM | nothing | 0.917 | 96.8 | 98.3 | 0.44 | 99.4 | 94.8 | 79.2 | 56.0 |
+| 16 mazes | LSTM | goal vector | 0.811 | 98.6 | 96.2 | 0.52 | 100.0 | 96.0 | 58.6 | 43.2 |
+| 16 mazes | LSTM | grid codes | 0.907 | 99.0 | 99.1 | 0.44 | 99.8 | 97.8 | 74.6 | 63.6 |
+| 1 maze | MLP | nothing | 0.949 | 99.2 | 96.6 | 0.50 | 100.0 | 100.0 | 56.0 | 40.6 |
+| 1 maze | MLP | goal vector | 0.968 | 100.0 | 94.8 | 0.55 | 100.0 | 98.4 | 60.0 | 60.6 |
+| 1 maze | LSTM | nothing | 0.959 | 98.4 | 99.0 | 0.44 | 99.6 | 99.8 | 78.0 | 54.6 |
+| 1 maze | LSTM | goal vector | 0.667 ± 0.131 | 89.2 | 82.4 | 0.47 | 96.8 | 80.8 | 45.4 | 46.6 |
+
+*Tier 1, trained in one hand-made room (E3's checkpoints).* CR in the held-out mazes:
+
+| Trained in | Backbone | nothing | goal vector | last seen, updated | last seen, frozen | xy | grid | noisy grid | RFF | grid + goal grid |
+|---|---|---|---|---|---|---|---|---|---|---|
+| C_maze | MLP | 95.9 | 91.3 | 97.1 | 96.0 | 92.0 | 90.7 | 97.8 | 91.1 | 90.6 |
+| C_maze | LSTM | 96.9 | 69.8 | 95.9 | 86.0 | 87.3 | 97.1 | 88.2 | 85.5 | 90.5 |
+| four_room | MLP | 68.7 | 49.9 | 64.0 | 78.2 | 64.1 | 67.6 | 80.1 | 70.8 | 72.8 |
+| four_room | LSTM | 77.4 | 53.6 | 59.1 | 77.0 | 82.4 | 66.0 | 97.1 | 60.5 | 65.0 |
+
+**Reading.**
+- **H11 fails in its stated form.** One maze is enough to transfer to the held-out mazes: 96.6 / 99.0% for MLP / LSTM told nothing. The held-out mazes come from the same generator at the same size, so they are close to in-distribution and near ceiling. Layout diversity helps only the MLP, and only in the larger hand-made mazes: medium_maze 69 vs 56%, hard_maze 62 vs 41% (SE up to 14). The LSTM told nothing gains nothing from 16 layouts (79 / 56 vs 78 / 55%).
+- **The training room matters more than anything the agent is told.** From C_maze, agents reach 86–98% in the held-out mazes (70% for the LSTM told the goal vector). From four_room, they reach 50–97%, mostly 60–80%. four_room is open and its goal is often in view, so it teaches little maze search. Both rooms reach 80–100% in their own room. hard_maze is near the floor from four_room (15–31%, 58% for the noisy-grid LSTM) and at 21–60% from C_maze.
+- **The goal vector buys path length and costs transfer (H12's counter-argument).**
+  - It has the highest SPL in every tier-2 row (0.47–0.57 in the held-out mazes, against 0.44–0.50), so when it succeeds it takes the direct path.
+  - In medium_maze and hard_maze it lowers CR in 6 of 8 tier-2 comparisons. The exception is the one-maze MLP: 60 / 61% against 56 / 41%.
+  - In tier 1 it is the worst condition in 3 of 4 rows, 5–27 points below told nothing in the held-out mazes. In the fourth row (C_maze MLP) it is within a point of the grid codes. It is also worst in medium_maze, for example C_maze LSTM 43 vs 67%.
+  - A policy that learned to follow a vector that points through walls gets stuck behind walls in a new layout. The LSTM is hit hardest. On one maze it learns slowly (AUC 0.667 ± 0.131) and transfers worst (82% in the held-out mazes). 16 layouts repair the held-out mazes (96%) but not the hand-made ones (59 / 43% against 79 / 56% told nothing).
+- **Telling the position doesn't help transfer.** The grid codes of agent and goal are within 8 points of told nothing in tier 2, in both directions. In tier 1, xy, grid and RFF are mostly at or below told nothing, in line with E3's in-room result. The largest gain is +5 points, for xy with the four_room LSTM.
+- **The outlier is the noisy grid.** It is the best condition in 3 of 4 tier-1 rows. four_room LSTM reaches 97.1 vs 77.4% (per-maze SE ≤ 3) and hard_maze 58 vs 29%. Unexplained. One reading is that the noise keeps the policy from memorising the training room's coordinates. It needs its own check before it goes in the paper.
+
+**Why the goal vector hurts (Nov 23, no new training).** `scripts/goal_vector_diagnostics.py` (`.sh` for the jobs) rolls out every goal-told checkpoint of E6 tier 2 and E3 in its training room, medium_maze, hard_maze and 4 held-out mazes, 100 episodes each at 4096 steps. It runs each agent twice: told, and with the goal slot zeroed, which is the input an agent told nothing sees. Each failed episode is described by:
+- stuck: it moved less than 50 units in its last 512 steps;
+- blocked: a wall lies between where it ended and the goal;
+- facing: the mean cosine of the goal bearing over the last 512 steps;
+- coverage: the share of 50-unit cells it visited.
+
+Tables are in `<sweep>/goal_diagnostics_<timestamp>/` and in W&B (group `report_nov19`, section E6).
+- **The failure is homing.** Goal-told agents fail after less search, and most of them end pressed against a wall, facing the goal.
+  - Blocked is 0.8–1.0 for every agent in the mazes, told or not, so it doesn't separate the conditions.
+  - The consistent signal is coverage. In medium_maze, failed episodes of goal-told agents visit 5–18% of the maze, against 12–46% for the same backbone and room told nothing (in every one of the 8 pairs).
+  - Stuck and facing separate the LSTMs and everything trained in four_room or C_maze. Goal-told agents in medium_maze have stuck 0.28–0.86 and facing 0.11–0.50, against stuck 0.01–0.37 and facing 0.01–0.16 told nothing. The exception is E6's MLP told the goal vector: stuck 0.07 / 0.23 and facing 0.02 / 0.09, so it fails by short search, not pressed against a wall.
+  - The one-maze LSTM told the goal vector, in medium_maze, has stuck 0.52 and facing 0.25. Its failed episodes cover 15% of the maze against 46% for the LSTM told nothing. In its own training maze, every failure (12%) ends stuck with facing 0.55.
+  - So the vector gives a shortcut (turn toward the goal, walk) that works wherever the straight line is mostly open, and the policy stops searching where it isn't.
+- **From the open four_room, the vector misleads.** Zeroing the goal slot at test time raises held-out CR from 51 to 82% for the MLP (every seed, +19 to +46 points) and from 54.5 to 66.5% for the LSTM (3 of 5 seeds gain 13–31 points). The agent's own search is better than its homing. This is the H12 counter-argument in its plain form.
+- **In mazes, the LSTM's loss is a training failure of some seeds, not of the condition.**
+  - One maze, LSTM told the goal vector: seeds 100 and 102 learn (AUC 0.94 / 0.96) and transfer like the LSTM told nothing (99–100% held-out). Seeds 101, 103 and 104 stall (AUC 0.47 / 0.29 / 0.67) and transfer worst (87 / 50 / 79%). Seed 103 reaches 48% in its own maze.
+  - Every seed of the LSTM told nothing reaches AUC 0.92–0.98.
+  - E3's C_maze LSTM told the goal vector shows the same: AUC 0.08–0.82, and its two weakest seeds (0.08 / 0.21) transfer worst (51 / 56%). Here even the good seeds stay below told nothing (85–86 vs 97%).
+  - The MLP told the goal vector doesn't stall (one-maze AUC 0.968). So the mean of 82% in the tier-2 table mixes healthy and stalled seeds.
+- **Even the healthy seeds lean on the vector where the detours are long.** In medium_maze, zeroing the slot raises seeds 100 / 102 from 67 / 74% to 88 / 88%. In the held-out mazes it changes them by 1–2 points. They learned to search, but the vector overrides the search once the goal is close in a straight line and far by path.
+- **Not explained yet: why some LSTM seeds stall.**
+  - The likely candidate is the easy local optimum above, met early, when the entropy is still high enough to find it and the LSTM's learning rate (3e-4, against 1e-4 for the MLP) is high enough to lock it in. The learning rate is a confound of every MLP / LSTM comparison here.
+  - Check, if a slot is free: the one-maze LSTM told the goal vector at lr 1e-4, seeds 100–104 (5 runs, about 1–3 h each).
+  - If its seeds stop stalling, the paper's claim becomes "the goal vector makes recurrent training fragile at our learning rate", not "it costs transfer".
+  - A one-seed smoke test on Nov 22 (zeroing raised one held-out maze from 62 to 100%) was not representative.
+
+**Harder held-out tier (Nov 23).** The 6 × 4 held-out mazes sit near ceiling, so they can't measure H11.
+- **Calibration** (seed 100, two mazes per shape, five E6 checkpoints, `generate_mazes.py --cells/--loops/--cell`):
+  - The braided 12 × 5 mazes and the narrow braided 15 × 6 mazes stay at 70–100% for most checkpoints.
+  - Only the loop-free mazes with 80-unit corridors (15 × 6 cells, 1200 × 480) spread the conditions: 89% for the 16-maze MLP, 64% for the 16-maze LSTM, 30–48% for the one-maze LSTMs and the goal-told ones.
+  - Removing the loops costs the goal-told agents about 27 points and the others almost nothing. Dead ends are where homing fails.
+  - A 1024-step budget lowers everyone by up to about 20 points without changing the order, so the budget stays 4096.
+- **The tier:** 8 such mazes from fresh seeds (1000–1007, not the calibration layouts), `rooms/procgen/perfect15x6_*.json`.
+- **Scoring:** all E6 tier-2 and E3 checkpoints (`e6_transfer_eval.sh <sweep> <timestamp> <shards> '"rooms/procgen/perfect15x6_*.json"'`), jobs 22022393–22022429, summaries 22022406 / 22022430. Queued Nov 23.
+
+### E7: Distance in the input and depth aux, on sighted agents — 30 runs (Nov 20; launched Nov 21, launcher job 21858510)
+
+**Why.** E4 never asked "with or without distance" cleanly. Depth aux needs the distance channel hidden, and with colour off a masked agent is blind: every ray only reports "wall". So hiding distance compared blind with sighted (masked LSTM 0.12 against 0.96 / 0.81 unmasked), and the depth head had nothing to predict depth from. Depth aux never beat its matched reference: Stage 1 masked LSTM depth + loop closure 0.18 vs 0.12, depth alone 0.11; Stage 2 masked LSTM depth + loop closure 0.08 vs 0.06, masked MLP depth 0.12 vs 0.12; all near the floor.
+
+**Design.** The walls carry a room-local Perlin texture (`colour_mode: room_local`, period 200, so no global place code). Without distances the agent still sees the texture, and its scale across the rays changes with distance. That is the setting of Mirowski et al. 2017, whose depth aux predicts depth from RGB. The conditions are sighted (distances in), masked (distances hidden), and masked + depth aux (coefficient 1.0, no loop closure). Each runs with an MLP or LSTM backbone on medium_maze at E4 Stage 2's aux-theme settings (MLP encoder, continuous, no collision penalty, random goals, γ 0.999, 4096 steps), seeds 100–104. `scripts/e7_distance_depth.sh`, launcher job 21685736. E4 Stage 2's colour-off masked runs (same settings and seeds) are the blind reference.
+
+**Reading.** Sighted − masked = what the distance channel adds when the agent can still see. Masked + depth − masked = the depth aux at a target the policy can't read, the clean replication of Mirowski's depth result in 2D. Not tested: a depth target outside the field of view (rear rays) for an agent that keeps its distances, which needs extra rays in the env.
+
+### Stretch (only if slots are idle)
 - **One converted hospital floor plan** with the final config as a demo figure (for eCAADe).
 
 ### Architecture-side twin paper (eCAADe 2027, abstract ~mid-January, estimate)
@@ -566,7 +747,7 @@ All stages use 4096-step episodes and gamma 0.999. Stages 1 and 2 share medium_m
 Reuse Figures 2 and 4 and add **trajectory statistics** that matter for occupant simulation. These need no human data and are computed from evaluation rollouts you already save:
 - path ratio vs the navmesh/A* shortest path (= 1/SPL on successes);
 - distance-to-wall histogram (wall hugging vs corridor centring);
-- revisit rate (fraction of cells visited more than once) and dead-end entries;
+- revisit rate and dead-end entries. Revisits are implemented (Nov 21) as the revisited path fraction: the share of the walked distance on ground the agent left (> 40 units) and came back to (< 20), the loop closure label's definition with η₁/η₂ fixed for every arm. It is saved for the goal-reaching CR episodes (`rev`) and for all CR episodes (`rev_all`), so a policy that loops until it times out is counted. (`rev` first used the quickest successes that DTW used, and read 0 for every agent; fixed Nov 22.) New runs save it, and `scripts/revisit_eval.sh` backfills finished sweeps from best.pt. It is an exploratory secondary metric next to AUC (memory should lower it at equal success), not pre-registered. Dead-end entries are not implemented;
 - occupancy heatmaps per design choice;
 - DTW to the funnel path (already implemented).
 

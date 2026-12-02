@@ -49,7 +49,8 @@ def main(cfg: DictConfig):
             print(f"{run.name} ({run.id}) already has its metrics")
             continue
 
-        room = Path(run.config["env"]["room_path"]).stem
+        # room_name: the room folder, which differs from room_path's for runs on several layouts (env.room_set)
+        room = run.config.get("room_name", Path(run.config["env"]["room_path"]).stem)
         seed_dir = sweep_dir / room / storage_name_of(run.config) / f"seed_{run.config['seed']}"
         summary = seed_metric_summary(seed_dir)
         if not summary:

@@ -4,7 +4,7 @@ set -euo pipefail
 ETH_USERNAME=eazevedo
 PROJECT_NAME=semproj
 SCRATCH=/cluster/scratch/${ETH_USERNAME}/${PROJECT_NAME}
-VENV=${HOME}/venvs/semproj
+VENV=${HOME}/venvs/${PROJECT_NAME}   # uv venv, pinned by requirements.txt (replaced miniforge3, Nov 21)
 # Under sbatch the script runs from a copy in /var/spool/slurm, so BASH_SOURCE
 # points there; resolve the repo from the submission directory instead.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
@@ -16,12 +16,16 @@ fi
 # eth_proxy gives the login node outbound internet (needed by pip/wandb).
 module load eth_proxy
 
-if [ ! -f "${VENV}/bin/activate" ]; then
-    echo "No venv at ${VENV}. Build it first: ${PROJECT_ROOT}/scripts/build_venv.sh" >&2
+if [ ! -x "${VENV}/bin/python" ]; then
+    echo "No venv at ${VENV}. Create it with uv first:" >&2
+    echo "  uv venv --python 3.11 ${VENV}" >&2
+    echo "  uv pip install --python ${VENV}/bin/python --no-deps -r ${PROJECT_ROOT}/requirements.txt" >&2
     exit 1
 fi
-source "${VENV}/bin/activate"
+# The submitit jobs run the launcher's sys.executable, i.e. this venv's python
 set +u
+source "${VENV}/bin/activate"
+set -u
 
 # E2 follow-up: does the number of stacked LSTM layers change memory? Every recurrent run so far has 2 layers
 # (configs/backbone/lstm_backbone.yaml). Layers stack per step and don't lengthen the gradient path in time,

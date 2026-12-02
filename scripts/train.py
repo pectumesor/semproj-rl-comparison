@@ -15,7 +15,8 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 import wandb
 
 from utils import (create_ppo_agent, evaluate_model_on_metrics,
-save_video, create_buffer, create_algorithm, create_environment, seed_metric_summary)
+save_video, create_buffer, create_algorithm, create_environment, seed_metric_summary,
+evaluate_transfer, transfer_cfg, training_range)
 from envs import (NavigationEnv, FrameStackWrapper, compute_num_rays, compute_proprio_dim)
 from utils.rollout_video import FPS, record
 
@@ -39,6 +40,8 @@ def variant_name(cfg: DictConfig):
     info = cfg.env.information
     depth = len(cfg.backbone.backbone_hidden_sizes)
     recurrent = cfg.backbone.name != "mlp"
+    lc_grad = cfg.head.auxiliary_head.get("loop_closure_grad", "full")
+    enc = cfg.observation.get("distance_encoding", None)
     return (
         f"colour:{cfg.env.colour_mode}_goal:{cfg.env.goal_mode}_"
         f"ginfo:{info.goal_info}_pinfo:{info.position_info}_ggrid:{info.goal_grid}_"
@@ -48,6 +51,9 @@ def variant_name(cfg: DictConfig):
         f"mask:{'-'.join(map(str, cfg.observation.masked_channels)) or 'none'}_"
         f"width:{cfg.backbone.backbone_hidden_sizes[-1]}_lr:{cfg.algorithm.lr}"
         + (f"_aux:{cfg.head.auxiliary_head.depth_coeff}-{cfg.head.auxiliary_head.loop_closure_coeff}"
+           # Loop closure routing inside the aux value, so e4_promotion's matched reference (aux off) drops it
+           # with the coefficients. Only when not full, so earlier aux folders keep their names
+           + (f"-{lc_grad}" if lc_grad != "full" else "")
            if cfg.head.auxiliary_head.enabled else "")
         # Only when they differ from the default, so the folders of earlier sweeps keep their names
         + (f"_depth:{depth}" if depth != 2 else "")
@@ -58,11 +64,26 @@ def variant_name(cfg: DictConfig):
         # Random telling phase; abbreviated, an LSTM's E3T name is already ~245 bytes
         + ("_ph:rnd" if info.get("cue_phase", "start") == "random" else "")
         + ("_modact:True" if cfg.module_output_activation else "")
+        # Fixed sensor range (E6 transfer), in world units
+        + (f"_range:{cfg.env.max_range:g}" if cfg.env.get("range_type") == "fixed" else "")
+        # Distance encoding (E5): sin8 / rff8s4 / lin8
+        + (f"_denc:{ {'sinusoid': 'sin', 'rff': 'rff', 'linear': 'lin'}[enc.kind]}{enc.bands}"
+           + (f"s{enc.sigma:g}" if enc.kind == "rff" else "") if enc is not None and enc.kind != "none" else "")
         # Minibatch sizes set the number of updates per iteration: envs for a recurrent backbone (default 64),
         # samples for the MLP (default 256)
         + (f"_mb:{cfg.algorithm.minibatch_size}" if recurrent and cfg.algorithm.minibatch_size != 64 else "")
         + (f"_bs:{cfg.algorithm.mini_batch_size}" if not recurrent and cfg.algorithm.mini_batch_size != 256 else "")
     )
+
+def run_room(cfg: DictConfig):
+    """
+    Room folder of a run under <storage>/{models,eval_metrics}/<timestamp>/: the room's name, or for a run that
+    trains on env.room_set the set's, e.g. rooms/procgen/train_*.json -> set-procgen-train_N
+    """
+    room_set = cfg.env.get("room_set", None)
+    if room_set:
+        return f"set-{Path(room_set).parent.name}-{Path(room_set).stem.replace('*', 'N')}"
+    return Path(cfg.env.room_path).stem
 
 def run_names(cfg: DictConfig):
     """
@@ -113,24 +134,27 @@ def main(cfg: DictConfig):
                       "regresses its own input. Set observation.masked_channels=[3]")
 
     architecture_name, storage_name = run_names(cfg)
-    room = Path(cfg.env.room_path).stem
+    room = run_room(cfg)
 
     # storage_name in the config links the W&B run to its metric folder (scripts/log_metrics_to_wandb.py)
     run_config = OmegaConf.to_container(cfg, resolve=True)
     run_config.update({"architecture_name": architecture_name, "variant_name": variant_name(cfg),
-                       "storage_name": storage_name})
+                       "storage_name": storage_name, "room_name": room})
 
     with wandb.init(entity=cfg.wandb.entity, project=cfg.wandb.project, config=run_config,
                         group=cfg.wandb.group, name=f"{room}_{cfg.observation.name}_{cfg.backbone.name}_{cfg.algorithm.name}_seed_{cfg.seed}",
                         tags=[f"backbone:{cfg.backbone.name}", f"encoder:{cfg.observation.name}",f"algorithm:{cfg.algorithm.name}",
                               f"frame_stack:{frame_stack}", f"grid_cell:{grid_cell}",
                               f"auxiliary_head:{auxiliary_head}", f"room:{cfg.env.room_path}",
+                              f"loop_closure_grad:{cfg.head.auxiliary_head.get('loop_closure_grad', 'full')}",
                               f"colour:{cfg.env.colour_mode}", f"goal:{cfg.env.goal_mode}",
                               f"goal_info:{cfg.env.information.goal_info}",
                               f"position_info:{cfg.env.information.position_info}",
                               f"cue_info:{cfg.env.information.get('cue_info', 'none')}",
                               f"cue_phase:{cfg.env.information.get('cue_phase', 'start')}",
-                              f"fov:{cfg.env.fov}", f"action:{cfg.env.action_type}"],
+                              f"fov:{cfg.env.fov}", f"action:{cfg.env.action_type}",
+                              f"room_set:{cfg.env.get('room_set', None)}",
+                              f"distance_encoding:{OmegaConf.select(cfg, 'observation.distance_encoding.kind', default='none')}"],
                         sync_tensorboard=True, reinit=True, mode=cfg.wandb.mode):
 
         sweep_storage = Path(cfg.storage)
@@ -165,10 +189,18 @@ def main(cfg: DictConfig):
         agent.load_model(run_dir / f"best.pt", device, algorithm.optimizer)
         agent.eval()
 
+        # A run on several layouts (env.room_set) draws its video and scores its final metrics in room_path alone,
+        # with the training sensor: the navmesh behind SPL and DTW is one room's
+        final_cfg = cfg
+        if cfg.env.get("room_set", None):
+            final_cfg = transfer_cfg(cfg, cfg.env.room_path, training_range(cfg))
+            env = create_environment(cfg=final_cfg, agent=agent, num_rays=num_rays, ray_dim=ray_dim,
+                                     num_envs=cfg.env.num_envs, device=device)
+
         # --- Rollout + video ---
         # Whole deterministic episodes of best.pt (one per cue in the twin rooms, else 3), drawn from the env state
         # with rays, trail and outcome (utils/rollout_video.py, the same renderer as the report's rollouts)
-        render_env = create_environment(cfg=cfg, agent=agent, num_rays=num_rays,
+        render_env = create_environment(cfg=final_cfg, agent=agent, num_rays=num_rays,
                                         ray_dim=ray_dim, num_envs=1, device=device)
         title = (f"{room} - {cfg.observation.name}+{cfg.backbone.name}"
                  + (f" FS{cfg.observation.frame_stack.size}" if frame_stack else "") + f" - seed {cfg.seed}")
@@ -196,6 +228,14 @@ def main(cfg: DictConfig):
         # Final results on the run itself (AUC, CR, SPL, nDTW, ...), so runs can be compared in the W&B table.
         # In the summary, not logged: one value per run would plot as a dot at the step the run happened to end
         wandb.run.summary.update(seed_metric_summary(metrics_dir))
+
+        # Zero-shot transfer (E6): best.pt in rooms it never trained in, with its training sensor
+        if OmegaConf.select(cfg, "env.transfer.rooms", default=None):
+            transfer = evaluate_transfer(agent, cfg, list(cfg.env.transfer.rooms), metrics_dir / "transfer",
+                                         recurrent=cfg.backbone.name != "mlp", num_rays=num_rays, ray_dim=ray_dim,
+                                         max_steps=cfg.env.transfer.max_steps, device=device)
+            wandb.run.summary.update({f"Transfer/{target} {key}": value for target, (cr, spl) in transfer.items()
+                                      for key, value in (("CR", cr), ("SPL", spl))})
         
 if __name__ == "__main__":
     main()

@@ -90,4 +90,4 @@ Read the neighbouring code and copy it. The recurring patterns are:
 - **Fully vectorised torch**, with no Python loops over envs. `mask = done` style resets, `torch.where` for branches.
 - **Hydra configs** are grouped by folder (`algorithm/`, `env/`, `observation/`, `backbone/`, `head/`) with long explanatory comments on non-obvious values, and a factory function per component.
 - **Logging:** `print(f"[PPO] key={value:.4f} …")` and W&B keys in Title Case ("Eval Success Rate").
-- **Sweep scripts** are self-contained bash with the venv/Euler header, `join()` for Hydra comma lists, one `NOW` timestamp per sweep, `|| echo "Some training jobs failed…"`, and `evaluate_metrics.py` at the end.
+- **Sweep scripts** are self-contained bash with the venv/Euler header (`~/venvs/semproj`), `join()` for Hydra comma lists, one `NOW` timestamp per sweep, `|| echo "Some training jobs failed…"`, and `evaluate_metrics.py` at the end.

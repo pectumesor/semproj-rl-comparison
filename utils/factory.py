@@ -1,7 +1,7 @@
 from models import (MLPObservationEmbeddings, CNNObservationEmbeddings,
                      MLPBackbone, SimpleLSTM, SimpleGRU, GuassianPolicyHead, CategoricalPolicyHead, ValueNet, PPOAgent,
                       SquashedGaussianPolicyHead, DoubleQNet, SACAgent, RecurrentPPOAgent,
-                      FrameStackMLP, FrameStackCNN, DepthHead, LoopClosureHead)
+                      FrameStackMLP, FrameStackCNN, DepthHead, LoopClosureHead, create_ray_encoder)
 
 from algorithms import (MLPPPO, RecurrentPPO, MLPSAC, RolloutBuffer, ReplayBuffer, RecurrentRolloutBuffer,
                         FrameStackRolloutBuffer, FrameStackRecurrentRolloutBuffer, FrameStackReplayBuffer)
@@ -16,41 +16,49 @@ import torch
 
 def create_observation_model(frame_stack: bool, observation_type: str, ray_dim: tuple, cfg: DictConfig):
     output_activation = nn.ReLU if cfg.module_output_activation else nn.Identity
+    # The distance encoding (E5) grows the rays inside the embedding only, so the env and the buffers keep ray_dim
+    ray_encoder = create_ray_encoder(cfg)
+    ray_channels = int(ray_dim[0]) + (ray_encoder.extra_channels if ray_encoder is not None else 0)
+    embed_ray_dim = (ray_channels, int(ray_dim[-1]))
     if frame_stack:
         if observation_type == "mlp":
             return FrameStackMLP(
-                input_dim=np.prod(ray_dim) + cfg.env.proprio_dim,
+                input_dim=np.prod(embed_ray_dim) + cfg.env.proprio_dim,
                 stack_depth=cfg.observation.frame_stack.size,
                 hidden_sizes=cfg.observation.obs_embed_hidden_sizes,
                 out_feature_dim=cfg.observation.obs_embed_hidden_sizes[-1],
-                output_activation=output_activation
+                output_activation=output_activation,
+                ray_encoder=ray_encoder
                 )
         else:
 
             return FrameStackCNN(stack_depth=cfg.observation.frame_stack.size,
-                                ray_channels=cfg.env.ray_encoding,
+                                ray_channels=ray_channels,
                                 cnn_out_channels=cfg.observation.cnn_output_channels,
                                 out_feature_dim=cfg.observation.obs_embed_hidden_sizes[-1],
-                                output_activation=output_activation
+                                output_activation=output_activation,
+                                ray_encoder=ray_encoder
                                         )
     else:
         if observation_type == "mlp":
             return MLPObservationEmbeddings(
-                input_dim=np.prod(ray_dim) + cfg.env.proprio_dim,
+                input_dim=np.prod(embed_ray_dim) + cfg.env.proprio_dim,
                 hidden_sizes=cfg.observation.obs_embed_hidden_sizes,
                 out_feature_dim=cfg.observation.obs_embed_hidden_sizes[-1],
-                output_activation=output_activation
+                output_activation=output_activation,
+                ray_encoder=ray_encoder
             )
         else:
-            return CNNObservationEmbeddings(ray_channels=cfg.env.ray_encoding,
+            return CNNObservationEmbeddings(ray_channels=ray_channels,
                                         cnn_out_channels=cfg.observation.cnn_output_channels,
                                         num_rays=int(ray_dim[-1]),
                                         proprio_dim=cfg.env.proprio_dim,
                                         proprio_hidden_sizes=cfg.observation.obs_embed_hidden_sizes,
                                         out_feature_dim=cfg.observation.obs_embed_hidden_sizes[-1],
-                                        output_activation=output_activation
+                                        output_activation=output_activation,
+                                        ray_encoder=ray_encoder
                                         )
-    
+
 def create_environment(cfg: DictConfig, agent, num_rays: int, ray_dim: tuple, num_envs: int, device: str = "cpu"):
     from envs import NavigationEnv, NavigationEnvEasy, FrameStackWrapper  # deferred: envs -> utils.geometry -> utils -> models is circular at module scope
 

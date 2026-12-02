@@ -12,13 +12,17 @@ class MLPObservationEmbeddings(nn.Module):
     """
 
     def __init__(self, input_dim: int, hidden_sizes: Sequence[int], out_feature_dim: int,
-                 output_activation=nn.Identity):
+                 output_activation=nn.Identity, ray_encoder: nn.Module = None):
         super().__init__()
         self.net = build_mlp(input_dim, hidden_sizes, out_feature_dim, output_activation=output_activation)
+        # Optional distance encoding (E5), appends its channels before the MLP; input_dim counts them
+        self.ray_encoder = ray_encoder
 
     def forward(self, rays: torch.Tensor, proprio: torch.Tensor) -> torch.Tensor:
         # rays:   (B, num_channels, num_rays)
         # proprio:(B, 4)
+        if self.ray_encoder is not None:
+            rays = self.ray_encoder(rays)             # (B, C + 2K, R)
         x = torch.cat([rays.flatten(1), proprio], dim=-1)
         return self.net(x)
 
@@ -48,8 +52,11 @@ class CNNObservationEmbeddings(nn.Module):
         proprio_hidden_sizes: Sequence[int],
         out_feature_dim: int,
         output_activation=nn.Identity,
+        ray_encoder: nn.Module = None,
     ):
         super().__init__()
+        # Optional distance encoding (E5); ray_channels counts its channels
+        self.ray_encoder = ray_encoder
         self.cnn        = build_cnn1d(ray_channels, cnn_out_channels)
         self.proprio_net = build_mlp(proprio_dim, proprio_hidden_sizes, proprio_hidden_sizes[-1])
         self.fusion      = nn.Linear(cnn_out_channels * (num_rays // 2) + proprio_hidden_sizes[-1], out_feature_dim)
@@ -58,6 +65,8 @@ class CNNObservationEmbeddings(nn.Module):
     def forward(self, rays: torch.Tensor, proprio: torch.Tensor) -> torch.Tensor:
         # rays:    (B, ray_channels, num_rays)
         # proprio: (B, proprio_dim)
+        if self.ray_encoder is not None:
+            rays = self.ray_encoder(rays)               # (B, C + 2K, R)
         cnn_feat    = self.cnn(rays)                  # (B, cnn_out_channels * (num_rays // 2))
         proprio_feat = self.proprio_net(proprio)       # (B, proprio_hidden_sizes[-1])
         return self.output_activation(self.fusion(torch.cat([cnn_feat, proprio_feat], dim=-1)))  # (B, feature_dim)

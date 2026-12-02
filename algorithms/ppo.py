@@ -29,6 +29,12 @@ class PPOUpdateStats:
     mean_aux_loss: float = 0
     mean_depth_loss: float = 0
     mean_loop_closure_loss: float = 0
+    # Gradient diagnostics (RecurrentPPO): pre-clip norm over every parameter, and the task / loop closure
+    # gradient norms on the encoder and backbone, measured on the first minibatch of the update
+    mean_grad_norm: float = 0
+    grad_clip_fraction: float = 0
+    grad_norms: dict = None
+    loop_positive_rate: float = 0
     clip_fraction: float = 0
     explained_variance: float = 0
     max_kl: float = 0
@@ -574,6 +580,8 @@ class RecurrentPPO(MLPPPO):
         super().__init__(cfg=cfg, **kwargs)
 
         self.loop_labeler = None
+        self.loop_closure_grad = "full"
+        self.zero_speed_fraction = 0.0
         if cfg.head.auxiliary_head.enabled:
             from envs import LoopLabeler  # deferred: envs -> utils.geometry -> utils -> algorithms is circular at module scope
             self.depth_coeff = cfg.head.auxiliary_head.depth_coeff
@@ -586,6 +594,13 @@ class RecurrentPPO(MLPPPO):
                 eta2=cfg.head.auxiliary_head.eta2,
                 env=self.env.unwrapped, device=self.device
             )
+            self.loop_closure_grad = cfg.head.auxiliary_head.get("loop_closure_grad", "full")
+            if self.loop_closure_grad not in ("full", "backbone", "probe"):
+                raise ValueError(f"head.auxiliary_head.loop_closure_grad must be full, backbone or probe, "
+                                 f"got {self.loop_closure_grad}")
+            # backbone: the loop closure loss only accumulates into these, see update()
+            self.loop_closure_params = (list(self.agent.backbone_model.parameters())
+                                        + list(self.agent.loop_closure_head.parameters()))
 
         self.num_layers = num_layers
         self.hidden_size = hidden_size
@@ -615,14 +630,42 @@ class RecurrentPPO(MLPPPO):
         depth_loss = F.mse_loss(dist_pred, dist_labels)
 
         # Loop closure loss: predict from the LSTM hidden state whether the current position was already visited
+        # probe: detached, so the loss trains the head only and leaves the LSTM and encoder as the RL loss made them
+        if self.loop_closure_grad == "probe":
+            hidden_features = hidden_features.detach()
         loop_pred = self.agent.loop_closure_forward(hidden_features)       # (W*B, 1) logits
         loop_closure_loss = F.binary_cross_entropy_with_logits(loop_pred.squeeze(-1), loop_labels.reshape(-1))
 
         return depth_loss, loop_closure_loss
 
+    def compute_grad_norms(self, task_loss: torch.Tensor, loop_closure_loss: torch.Tensor = None):
+        """
+        L2 norms of the weighted task and loop closure gradients on the encoder and the backbone, as update()
+        applies them (backbone / probe routing included), e.g. to check whether the aux loss swamps the shared
+        features. Two to four extra backward passes, so it runs on one minibatch per update.
+        """
+        modules = {"Encoder": self.agent.obs_embed_model, "Backbone": self.agent.backbone_model}
+        losses = {"Task": self.task_coeff * task_loss}
+        if loop_closure_loss is not None:
+            losses["Loop Closure"] = self.loop_closure_coeff * loop_closure_loss
+
+        norms = {}
+        for loss_name, loss in losses.items():
+            for module_name, module in modules.items():
+                # backbone routing never lets the loop closure gradient reach the encoder (probe: the detach does it)
+                blocked = loss_name == "Loop Closure" and module_name == "Encoder" and self.loop_closure_grad == "backbone"
+                params = [p for p in module.parameters() if p.requires_grad]
+                grads = [] if blocked else torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+                sq_norm = sum((g.pow(2).sum() for g in grads if g is not None), torch.tensor(0.0, device=self.device))
+                norms[f"{loss_name} Grad Norm {module_name}"] = sq_norm.sqrt().item()
+        return norms
+
     def collect_rollout(self, obs: torch.Tensor, lstm_state: Tuple[torch.Tensor, torch.Tensor],
                          done: torch.Tensor, episode_starts: torch.Tensor):
-        
+
+        # Share of env steps whose speed command is 0 after clamping (continuous: the Gaussian mean sits below 0),
+        # the signature of an agent that stopped moving
+        zero_speed_steps = 0
         with torch.no_grad():
             for _ in range(self.buffer.num_steps):
 
@@ -645,6 +688,7 @@ class RecurrentPPO(MLPPPO):
                 (action, action_clipped,
                     action_log_prob, action_mu, action_std,
                     value, lstm_state) = self.agent.select_action(obs, lstm_state, episode_starts)
+                zero_speed_steps += (action_clipped[:, 1] <= 0).sum().item()   # action = (turning, speed)
                 next_obs, reward, terminated, truncated, info = self.env.step(action_clipped)
                 done = terminated | truncated
 
@@ -674,6 +718,7 @@ class RecurrentPPO(MLPPPO):
             last_val = self.agent.get_value(obs, lstm_state, torch.zeros_like(done))
             self.buffer.compute_returns(last_val)
 
+        self.zero_speed_fraction = zero_speed_steps / (self.buffer.num_steps * self.buffer.num_envs)
         return obs, lstm_state, done, episode_starts
 
     def sample_mini_batch(self, mini_batch: RecurrentRolloutBatch):
@@ -729,12 +774,17 @@ class RecurrentPPO(MLPPPO):
         mean_loop_closure_loss = 0
         mean_train_rew = 0
         mean_clip_fraction = 0
+        mean_grad_norm = 0
+        grad_clip_fraction = 0
+        grad_norms = {}
         num_updates = 0
 
         flat_ret = rollout_batch.ret.reshape(-1)
         flat_val = rollout_batch.val.reshape(-1)
         var_returns = flat_ret.var()
         explained_variance = (1 - (flat_ret - flat_val).var() / (var_returns + 1e-8)).item()
+        # Share of steps labelled as loop closures: an agent that stops moving drives it to 0
+        loop_positive_rate = recurrent_rollout_batch.loop_labels.mean().item()
 
         for bptt_window_batch, bptt_window_env_ids in self.sample_mini_batch(recurrent_rollout_batch):
 
@@ -794,9 +844,21 @@ class RecurrentPPO(MLPPPO):
 
             loss = self.task_coeff * task_loss + aux_loss
 
+            if num_updates == 0:
+                grad_norms = self.compute_grad_norms(task_loss, loop_closure_loss if self.loop_labeler is not None else None)
+
             self.optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(self.agent.parameters(), max_norm=self.max_grad_norm)
+            if self.loop_labeler is not None and self.loop_closure_grad == "backbone":
+                # Every loss but loop closure trains every module it reaches. Loop closure only accumulates into
+                # the LSTM and its head: the same LSTM gradient as one summed backward, but none on the encoder.
+                # A second LSTM pass on detached encoder features would give the same, at one more forward.
+                (self.task_coeff * task_loss + self.depth_coeff * depth_loss).backward(retain_graph=True)
+                (self.loop_closure_coeff * loop_closure_loss).backward(inputs=self.loop_closure_params)
+            else:
+                loss.backward()
+            # Pre-clip norm over every parameter: clipping scales the actor / critic gradients too, so an aux
+            # gradient that pushes it past max_grad_norm also shrinks the policy update
+            grad_norm = nn.utils.clip_grad_norm_(self.agent.parameters(), max_norm=self.max_grad_norm).item()
             self.optimizer.step()
 
             mean_kl += kl.item()
@@ -806,6 +868,8 @@ class RecurrentPPO(MLPPPO):
             mean_aux_loss += aux_loss.item()
             mean_depth_loss += depth_loss.item()
             mean_loop_closure_loss += loop_closure_loss.item()
+            mean_grad_norm += grad_norm
+            grad_clip_fraction += float(grad_norm > self.max_grad_norm)
             mean_train_rew += ret_batch.mean().item()
             mean_clip_fraction += ((ratio - 1).abs() > self.clip_esilon).float().mean().item()
             num_updates += 1
@@ -821,6 +885,8 @@ class RecurrentPPO(MLPPPO):
         mean_loop_closure_loss /= num_updates
         mean_train_rew /= num_updates
         mean_clip_fraction /= num_updates
+        mean_grad_norm /= num_updates
+        grad_clip_fraction /= num_updates
 
         return PPOUpdateStats(
             mean_kl=mean_kl,
@@ -830,6 +896,10 @@ class RecurrentPPO(MLPPPO):
             mean_aux_loss=mean_aux_loss,
             mean_depth_loss=mean_depth_loss,
             mean_loop_closure_loss=mean_loop_closure_loss,
+            mean_grad_norm=mean_grad_norm,
+            grad_clip_fraction=grad_clip_fraction,
+            grad_norms=grad_norms,
+            loop_positive_rate=loop_positive_rate,
             mean_train_rew=mean_train_rew,
             clip_fraction=mean_clip_fraction,
             explained_variance=explained_variance,
@@ -949,13 +1019,19 @@ class RecurrentPPO(MLPPPO):
                     f"Learning Rate": self.learning_rate,
                     f"Clip Fraction": stats.clip_fraction,
                     f"Explained Variance": stats.explained_variance,
+                    f"Mean Grad Norm": stats.mean_grad_norm,
+                    f"Grad Clip Fraction": stats.grad_clip_fraction,
+                    f"Zero Speed Fraction": self.zero_speed_fraction,
                 }
+                # Task / Loop Closure Grad Norm {Encoder, Backbone}, weighted as in the loss
+                log_data.update(stats.grad_norms or {})
                 if self.aux_flag:
                     # Aux loss is the weighted sum; depth / loop closure are logged unweighted
                     log_data[f"Mean Aux Loss"] = stats.mean_aux_loss
                     log_data[f"Mean Depth Loss"] = stats.mean_depth_loss
                     if isinstance(self, RecurrentPPO):
                         log_data[f"Mean Loop Closure Loss"] = stats.mean_loop_closure_loss
+                        log_data[f"Loop Closure Positive Rate"] = stats.loop_positive_rate
                 if mean_eval_return is not None:
                     log_data[f"Mean Eval Return"] = mean_eval_return
                     log_data[f"Mean Eval Length"] = mean_eval_length
