@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ETH_USERNAME=eazevedo
+PROJECT_NAME=semproj
+SCRATCH=/cluster/scratch/${ETH_USERNAME}/${PROJECT_NAME}
+VENV=${HOME}/venvs/${PROJECT_NAME}   # uv venv, pinned by requirements.txt (replaced miniforge3, Nov 21)
+# Under sbatch the script runs from a copy in /var/spool/slurm, so BASH_SOURCE
+# points there; resolve the repo from the submission directory instead.
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    PROJECT_ROOT="$(git -C "${SLURM_SUBMIT_DIR}" rev-parse --show-toplevel)"
+else
+    PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+
+# eth_proxy gives the login node outbound internet (needed by pip/wandb).
+module load eth_proxy
+
+if [ ! -x "${VENV}/bin/python" ]; then
+    echo "No venv at ${VENV}. Create it with uv first:" >&2
+    echo "  uv venv --python 3.11 ${VENV}" >&2
+    echo "  uv pip install --python ${VENV}/bin/python --no-deps -r ${PROJECT_ROOT}/requirements.txt" >&2
+    exit 1
+fi
+# The submitit jobs run the launcher's sys.executable, i.e. this venv's python
+set +u
+source "${VENV}/bin/activate"
+set -u
+
+# E8 MLP control for the LSTM fix probe (report: reports/E8 LSTM training failure.md, section 4, "Fix probe result").
+# Nov 27, user: "Yes, launch it". At iteration 100 every LSTM of the fix probe (scripts/e8_lstm_fix_probe.sh and its
+# clip copy) still collapsed to circling or standing still, with the policy mean saturated at the action bound, and
+# the training reward fell. The MLPs that learned in the screen (scripts/e8_action_heads.sh, beta and discrete 3)
+# ran at the same lr 1e-4 but with the entropy bonus 0.005 and other heads. This one MLP run uses the probe's exact
+# settings (tanh head, lr 1e-4, no entropy bonus, default init, seed 0): if it collapses too, these PPO settings and
+# not the LSTM are the problem; if it learns, the LSTM is.
+# E8 settings otherwise (rooms/procgen/hard15x6_00.json, arm A told its position, 4096-step episodes, goal event slot,
+# no early stopping). n_iterations stays at 1000, as the probe's LR schedule. The pilot's MLPs took about 4 h, so
+# 360 min may reach the final scoring, whose DTW needs 8G.
+#   sbatch --job-name=e8_mlp_control_launcher --time=08:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=2G \
+#       --output=/cluster/scratch/eazevedo/semproj/e8_mlp_control/launcher_%j.out scripts/e8_mlp_control.sh
+GROUP_NAME="e8_mlp_control"
+SEEDS=(0)                         # screening seed, as the probe
+EPISODE=4096
+LR=1e-4
+GOAL_RADIUS=16
+TIMEOUT=360                       # min
+NOW=$(date +"%Y%m%d_%H%M%S")
+STORAGE=${SCRATCH}/${GROUP_NAME}
+
+# Keep W&B and Hydra off the home folder's file quota
+export WANDB_DIR=${STORAGE}/wandb
+export WANDB_CACHE_DIR=${STORAGE}/wandb/cache
+export WANDB_DATA_DIR=${STORAGE}/wandb/data
+mkdir -p "${WANDB_DIR}" "${WANDB_CACHE_DIR}" "${WANDB_DATA_DIR}"
+
+join() { local IFS=","; echo "$*"; }
+
+# The one E8 maze
+MAZE="rooms/procgen/hard15x6_00.json"
+
+# LAUNCH=direct runs the one training in this job, without the submitit launcher: the launcher's own memory
+# doesn't fit under the group cap while other runs hold it (Nov 27, the first try was lost to a NODE_FAIL). Submit
+# it with the job's time and memory then, e.g. sbatch --export=ALL,LAUNCH=direct --time=06:00:00 --mem-per-cpu=3G
+if [[ "${LAUNCH:-euler}" == direct ]]; then
+    export PYTHONUNBUFFERED=1   # stdout to a file is block-buffered: a timeout kill lost every [PPO] line (Nov 28)
+    MODE=(hydra.run.dir="${STORAGE}/run/${NOW}/tanh_mlp")
+else
+    MODE=(--multirun
+        hydra/launcher=euler
+        hydra.sweep.dir="${STORAGE}/multirun/${NOW}/tanh_mlp"
+        hydra.launcher.submitit_folder="${STORAGE}/logs/%j"
+        hydra.launcher.timeout_min="${TIMEOUT}"
+        hydra.launcher.mem_per_cpu=8G)
+fi
+
+cd "${PROJECT_ROOT}"
+python scripts/train.py "${MODE[@]}" \
+    backbone=mlp_backbone \
+    algorithm.lr="${LR}" \
+    algorithm.entropy_coeff=0 \
+    env.action_type=continuous \
+    head.action_bound=tanh \
+    env.room_path="${MAZE}" \
+    env.on_goal=respawn \
+    env.information.goal_event_slot=true \
+    algorithm.early_stopping.enabled=false \
+    env.range_type=fixed \
+    env.max_range=1000 \
+    env.goal_radius="${GOAL_RADIUS}" \
+    env.colour_mode=off \
+    env.goal_mode=random \
+    env.information.reserve_info_slots=true \
+    env.information.goal_info=none \
+    env.information.position_info=grid \
+    env.gamma=0.999 \
+    algorithm.max_steps="${EPISODE}" \
+    wandb.group="${GROUP_NAME}" \
+    seed="$(join "${SEEDS[@]}")" \
+    storage="${STORAGE}" \
+    timestamp="${NOW}" \
+    || echo "Some training jobs failed or hit the timeout" >&2

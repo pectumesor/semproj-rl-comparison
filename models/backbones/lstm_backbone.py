@@ -1,6 +1,56 @@
 from typing import Sequence
+import math
 import torch
 import torch.nn as nn
+
+
+LAYER_NORM_MODES = ("none", "input", "cell")
+
+
+class LayerNormLSTM(nn.Module):
+    """
+    Multi-layer LSTM with layer normalisation (Ba, Kiros & Hinton 2016, arXiv:1607.06450):
+
+        i, f, g, o = LN(W_x x) + LN(W_h h) + b
+        c' = sigmoid(f) * c + sigmoid(i) * tanh(g)
+        h' = sigmoid(o) * tanh(LN(c'))
+
+    Same call as nn.LSTM for one step, x (1, B, D) and (h, c) each (num_layers, B, H) -> (out (1, B, H), (h', c')),
+    and the same input_size / hidden_size / num_layers attributes, so SimpleLSTM's loop and the buffers are unchanged.
+    Normalising the cell before its tanh keeps tanh(c) out of saturation: in E8 (Nov 26) the plain LSTM summed a
+    near-constant input into its cell until 30-75% of the units sat at |c| > 2.5, and its output stopped depending
+    on the observation. The weights are named weight_ih_l{k} / weight_hh_l{k} / bias_l{k} like nn.LSTM's, so
+    utils.factory.init_weights treats both alike.
+    """
+
+    def __init__(self, input_size: int, hidden_size: int, num_layers: int):
+        super().__init__()
+        self.input_size, self.hidden_size, self.num_layers = input_size, hidden_size, num_layers
+        bound = 1.0 / math.sqrt(hidden_size)   # nn.LSTM's default init
+        for k in range(num_layers):
+            in_dim = input_size if k == 0 else hidden_size
+            self.register_parameter(f"weight_ih_l{k}", nn.Parameter(torch.empty(4 * hidden_size, in_dim).uniform_(-bound, bound)))
+            self.register_parameter(f"weight_hh_l{k}", nn.Parameter(torch.empty(4 * hidden_size, hidden_size).uniform_(-bound, bound)))
+            # One bias: the two LayerNorms' own shifts would make a second one redundant
+            self.register_parameter(f"bias_l{k}", nn.Parameter(torch.zeros(4 * hidden_size)))
+        self.ln_ih = nn.ModuleList([nn.LayerNorm(4 * hidden_size) for _ in range(num_layers)])
+        self.ln_hh = nn.ModuleList([nn.LayerNorm(4 * hidden_size) for _ in range(num_layers)])
+        self.ln_cell = nn.ModuleList([nn.LayerNorm(hidden_size) for _ in range(num_layers)])
+
+    def forward(self, x: torch.Tensor, state: tuple[torch.Tensor, torch.Tensor]):
+        h0, c0 = state                                                               # (L, B, H) each
+        inp = x[0]                                                                   # (B, D)
+        hs, cs = [], []
+        for k in range(self.num_layers):
+            gates = (self.ln_ih[k](inp @ getattr(self, f"weight_ih_l{k}").T)
+                     + self.ln_hh[k](h0[k] @ getattr(self, f"weight_hh_l{k}").T)
+                     + getattr(self, f"bias_l{k}"))                                  # (B, 4H)
+            i, f, g, o = gates.chunk(4, dim=-1)
+            c = torch.sigmoid(f) * c0[k] + torch.sigmoid(i) * torch.tanh(g)          # (B, H)
+            h = torch.sigmoid(o) * torch.tanh(self.ln_cell[k](c))                    # (B, H)
+            hs.append(h); cs.append(c)
+            inp = h
+        return inp.unsqueeze(0), (torch.stack(hs), torch.stack(cs))
 
 
 class SimpleLSTM(nn.Module):
@@ -10,15 +60,23 @@ class SimpleLSTM(nn.Module):
     Args:
         input_dim: Dimension size of the input features: (B, input_dim)
         feature_dim: Dimenson of the LSTM hidden units feature size and also the feature dimension fed into heads: (B, feature_dim)
+        layer_norm: none | input (LayerNorm on the embedding before the LSTM) | cell (LayerNormLSTM)
     """
 
-    def __init__(self, input_dim: int, feature_dim: int, num_layers: int):
+    def __init__(self, input_dim: int, feature_dim: int, num_layers: int, layer_norm: str = "none"):
         super().__init__()
 
-        self.lstm = nn.LSTM(input_size=input_dim,
-                                hidden_size=feature_dim,
-                                num_layers=num_layers,
-                                )
+        if layer_norm not in LAYER_NORM_MODES:
+            raise ValueError(f"backbone.layer_norm must be one of {LAYER_NORM_MODES}, got {layer_norm}")
+        # Identity has no parameters, so checkpoints without layer norm load as before
+        self.input_norm = nn.LayerNorm(input_dim) if layer_norm == "input" else nn.Identity()
+        if layer_norm == "cell":
+            self.lstm = LayerNormLSTM(input_size=input_dim, hidden_size=feature_dim, num_layers=num_layers)
+        else:
+            self.lstm = nn.LSTM(input_size=input_dim,
+                                    hidden_size=feature_dim,
+                                    num_layers=num_layers,
+                                    )
 
     @property
     def num_layers(self):
@@ -33,7 +91,7 @@ class SimpleLSTM(nn.Module):
     def forward(self, input_feats: torch.Tensor, lstm_state: tuple[torch.Tensor, torch.Tensor], done: torch.Tensor):
 
         batch_size = lstm_state[0].shape[1]
-        hidden = input_feats.reshape((-1, batch_size, self.lstm.input_size))
+        hidden = self.input_norm(input_feats).reshape((-1, batch_size, self.lstm.input_size))
         done = done.reshape((-1, batch_size)).float()
         new_hidden = []
         for features, episode_start in zip(hidden, done):
@@ -59,11 +117,15 @@ class SimpleGRU(nn.Module):
     Args:
         input_dim: Dimension size of the input features: (B, input_dim)
         feature_dim: Dimension of the GRU hidden units and of the features fed into the heads: (B, feature_dim)
+        layer_norm: none | input (LayerNorm on the embedding before the GRU); no layer-normalised GRU cell yet
     """
 
-    def __init__(self, input_dim: int, feature_dim: int, num_layers: int):
+    def __init__(self, input_dim: int, feature_dim: int, num_layers: int, layer_norm: str = "none"):
         super().__init__()
 
+        if layer_norm not in ("none", "input"):
+            raise ValueError(f"backbone.layer_norm for the GRU must be none or input, got {layer_norm}")
+        self.input_norm = nn.LayerNorm(input_dim) if layer_norm == "input" else nn.Identity()
         self.gru = nn.GRU(input_size=input_dim,
                           hidden_size=feature_dim,
                           num_layers=num_layers,
@@ -80,7 +142,7 @@ class SimpleGRU(nn.Module):
     def forward(self, input_feats: torch.Tensor, state: tuple[torch.Tensor, torch.Tensor], done: torch.Tensor):
 
         batch_size = state[0].shape[1]
-        hidden = input_feats.reshape((-1, batch_size, self.gru.input_size))
+        hidden = self.input_norm(input_feats).reshape((-1, batch_size, self.gru.input_size))
         done = done.reshape((-1, batch_size)).float()
         h_state, unused_cell = state
         new_hidden = []

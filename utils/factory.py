@@ -1,7 +1,8 @@
 from models import (MLPObservationEmbeddings, CNNObservationEmbeddings,
                      MLPBackbone, SimpleLSTM, SimpleGRU, GuassianPolicyHead, CategoricalPolicyHead, ValueNet, PPOAgent,
+                      TanhGaussianPolicyHead, BetaPolicyHead, ClippedActionGaussianPolicyHead, ValueNormalizer,
                       SquashedGaussianPolicyHead, DoubleQNet, SACAgent, RecurrentPPOAgent,
-                      FrameStackMLP, FrameStackCNN, DepthHead, LoopClosureHead, create_ray_encoder)
+                      FrameStackMLP, FrameStackCNN, DepthHead, LoopClosureHead, create_ray_encoder, orthogonal_init_)
 
 from algorithms import (MLPPPO, RecurrentPPO, MLPSAC, RolloutBuffer, ReplayBuffer, RecurrentRolloutBuffer,
                         FrameStackRolloutBuffer, FrameStackRecurrentRolloutBuffer, FrameStackReplayBuffer)
@@ -82,26 +83,46 @@ def create_backbone_model(backbone_type: str, cfg: DictConfig):
 
         return SimpleLSTM(input_dim=cfg.observation.obs_embed_hidden_sizes[-1],
                           feature_dim= cfg.backbone.lstm_backbone_feature_dim,
-                          num_layers=cfg.backbone.lstm_num_layers)
+                          num_layers=cfg.backbone.lstm_num_layers,
+                          layer_norm=cfg.backbone.get("layer_norm", "none"))
     elif backbone_type == "gru":
 
         return SimpleGRU(input_dim=cfg.observation.obs_embed_hidden_sizes[-1],
                          feature_dim= cfg.backbone.lstm_backbone_feature_dim,
-                         num_layers=cfg.backbone.lstm_num_layers)
+                         num_layers=cfg.backbone.lstm_num_layers,
+                         layer_norm=cfg.backbone.get("layer_norm", "none"))
     else:
         raise ValueError(f"Unknown backbone {backbone_type}")
+
+def head_input_dim(cfg: DictConfig) -> int:
+    """
+    Feature size the policy and value heads read: the backbone's output, plus the observation embedding
+    for a recurrent backbone with backbone.obs_skip (RecurrentAgent.forward concatenates them)
+    """
+    skip = cfg.backbone.name != "mlp" and cfg.backbone.get("obs_skip", False)
+    return cfg.backbone.backbone_hidden_sizes[-1] + (cfg.observation.obs_embed_hidden_sizes[-1] if skip else 0)
 
 def create_policy_head(cfg: DictConfig):
     from envs import DISCRETE_ACTION_TABLES  # deferred: envs -> utils.geometry -> utils -> models is circular at module scope
 
     if cfg.env.get("action_type", "continuous") == "discrete":
-        return CategoricalPolicyHead(backbone_dim=cfg.backbone.backbone_hidden_sizes[-1],
+        return CategoricalPolicyHead(backbone_dim=head_input_dim(cfg),
                                      action_table=DISCRETE_ACTION_TABLES[cfg.env.discrete_actions],
                                      hidden_sizes=cfg.head.policy_hidden_sizes)
 
-    return GuassianPolicyHead(backbone_dim=cfg.backbone.backbone_hidden_sizes[-1],
-                              actions_dim=cfg.env.act_dim,
-                              hidden_sizes=cfg.head.policy_hidden_sizes)
+    # How the continuous policy respects the action bounds, see head.action_bound in configs/head/base_head.yaml
+    action_bound = cfg.head.get("action_bound", "clip")
+    if action_bound in ("clip", "bound_loss"):   # bound_loss is the same head, plus a loss term in PPO's update
+        return GuassianPolicyHead(backbone_dim=head_input_dim(cfg),
+                                  actions_dim=cfg.env.act_dim,
+                                  hidden_sizes=cfg.head.policy_hidden_sizes)
+    heads = {"tanh": TanhGaussianPolicyHead, "beta": BetaPolicyHead, "capg": ClippedActionGaussianPolicyHead}
+    if action_bound not in heads:
+        raise ValueError(f"head.action_bound must be clip, bound_loss, tanh, beta or capg, got {action_bound}")
+    return heads[action_bound](backbone_dim=head_input_dim(cfg),
+                               actions_dim=cfg.env.act_dim,
+                               hidden_sizes=cfg.head.policy_hidden_sizes,
+                               action_low=cfg.env.action_low, action_high=cfg.env.action_high)
     
 def create_agent(sb3_flag: bool, cfg: DictConfig, ray_dim: tuple, env = None, tensorboard_log: str = None):
 
@@ -134,12 +155,19 @@ def create_ppo_agent(ray_dim: tuple,  cfg: DictConfig):
 
     actor = create_policy_head(cfg)
         
-    critic = ValueNet(backbone_dim=cfg.backbone.backbone_hidden_sizes[-1],
+    critic = ValueNet(backbone_dim=head_input_dim(cfg),
                      hidden_sizes=cfg.head.value_hidden_sizes)
 
     masked_channels = list(cfg.observation.get("masked_channels", []))
+    # weight_init in configs/base.yaml: default (PyTorch's) or orthogonal (SB3 / CleanRL)
+    weight_init = cfg.get("weight_init", "default")
+    if weight_init not in ("default", "orthogonal"):
+        raise ValueError(f"weight_init must be default or orthogonal, got {weight_init}")
     
     if cfg.backbone.name == "mlp":
+        if cfg.backbone.get("separate_critic", False) or cfg.algorithm.get("value_norm", False):
+            raise ValueError("backbone.separate_critic and algorithm.value_norm are implemented for recurrent "
+                             "backbones only (RecurrentAgent)")
         depth_head = None
         if cfg.head.auxiliary_head.enabled:
             # Depth is predicted from the observation embedding, as in the recurrent agent
@@ -147,13 +175,21 @@ def create_ppo_agent(ray_dim: tuple,  cfg: DictConfig):
                                    hidden_sizes=cfg.head.auxiliary_head.depth_hidden_sizes,
                                    output_dim=int(ray_dim[-1]))  # one depth value per ray
 
-        return PPOAgent(obs_embed_model= observation_model,
+        agent = PPOAgent(obs_embed_model= observation_model,
                         backbone_model= backbone_model,
                         actor=actor, critic=critic,
                         action_low=cfg.env.action_low, action_high=cfg.env.action_high,
                         depth_head=depth_head, masked_channels=masked_channels)
     else:
         depth_head, loop_closure_head = None, None
+        # backbone.separate_critic: the critic gets an encoder and a recurrent backbone of its own, built like the
+        # actor's (RecurrentAgent.actor_critic_forward)
+        critic_embed_model, critic_backbone_model = None, None
+        if cfg.backbone.get("separate_critic", False):
+            critic_embed_model = create_observation_model(frame_stack=cfg.observation.frame_stack.enabled,
+                                                          observation_type=cfg.observation.name,
+                                                          ray_dim=ray_dim, cfg=cfg)
+            critic_backbone_model = create_backbone_model(backbone_type=cfg.backbone.name, cfg=cfg)
         aux_cfg = cfg.head.auxiliary_head
         if aux_cfg.enabled:
             # Depth is predicted from the observation embedding, loop closure from the LSTM hidden state
@@ -163,12 +199,17 @@ def create_ppo_agent(ray_dim: tuple,  cfg: DictConfig):
             loop_closure_head = LoopClosureHead(feature_dim=cfg.backbone.lstm_backbone_feature_dim,
                                                 hidden_sizes=aux_cfg.loop_closure_hidden_sizes)
 
-        return RecurrentPPOAgent(obs_embed_model= observation_model,
+        agent = RecurrentPPOAgent(obs_embed_model= observation_model,
                                  backbone_model= backbone_model,
                                  actor=actor, critic=critic,
                                  action_low=cfg.env.action_low, action_high=cfg.env.action_high,
                                  depth_head=depth_head, loop_closure_head=loop_closure_head,
-                                 masked_channels=masked_channels)
+                                 masked_channels=masked_channels, obs_skip=cfg.backbone.get("obs_skip", False),
+                                 critic_embed_model=critic_embed_model, critic_backbone_model=critic_backbone_model,
+                                 value_norm=ValueNormalizer() if cfg.algorithm.get("value_norm", False) else None)
+    if weight_init == "orthogonal":
+        orthogonal_init_(agent, actor=actor, critic=critic)
+    return agent
 
 def create_sac_agent(observation_type: str, ray_dim:int, cfg: DictConfig):
      
@@ -308,7 +349,8 @@ def create_algorithm(cfg: DictConfig, algorithm_name: str, backbone_type: str, b
     if backbone_type == "mlp":
         return MLPPPO(buffer, device, env, eval_env, agent, cfg)
     else:
-        return RecurrentPPO(num_layers=cfg.backbone.lstm_num_layers, hidden_size=cfg.backbone.lstm_backbone_feature_dim,
+        # agent.state_size: the recurrent state's last dim, doubled when the critic has its own backbone
+        return RecurrentPPO(num_layers=cfg.backbone.lstm_num_layers, hidden_size=agent.state_size,
                                      minibatch_size=cfg.algorithm.minibatch_size,
                                      bptt_window=cfg.backbone.bptt_window_size,
                                      buffer=buffer, device=device, env=env, eval_env=eval_env,

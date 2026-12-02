@@ -41,6 +41,8 @@ class NavigationEnv(gym.Env):
             position  (G)  xy / random Fourier features / grid code / grid code of a noisy path integration
             goal grid (G)  grid code of the goal position
             cue       (4)  one-hot of the cued room on every cue_interval-th step, zeros otherwise
+            goal event (1) 1 in the observation that starts a new trial (on_goal respawn / new_goal / next_object)
+            target    (K)  one-hot of the current target among env.objects.count objects (E9)
 
 
     Action: (num_envs, 2)
@@ -49,6 +51,12 @@ class NavigationEnv(gym.Env):
 
     Episodes terminate on success (within goal_radius of the goal) or on failure (entering a goal
     region that isn't the episode's goal, goal_mode=regions). info["success"] tells the two apart.
+    With env.on_goal respawn / new_goal a success starts the next trial in the same layout instead
+    (info["goal_event"]), and only the time limit ends the episode.
+
+    With env.objects.count = K > 0 (E9) every episode places K coloured disks, and the goal is the current target among
+    them. The rays see every object (channel 1) in its own colour; on_goal=next_object makes another object the target
+    after each find, the agent staying where it is.
     """
 
     def __init__(
@@ -111,6 +119,36 @@ class NavigationEnv(gym.Env):
         self.junction_potential = torch.zeros(num_envs, dtype=torch.float32, device=device)  # Φ(s_t)
         if self.junction_shaping != 0.0 and (self.junction_path is None or self.junction_box is None):
             raise ValueError(f"env.junction_shaping needs junction_path and junction_region in {cfg.env.room_path}")
+
+        # Several goals per episode (E8), see configs/env/base_env.yaml
+        self.on_goal = cfg.env.get("on_goal", "end")
+        if self.on_goal not in ("end", "respawn", "new_goal", "next_object"):
+            raise ValueError(f"env.on_goal must be end, respawn, new_goal or next_object, got {self.on_goal}")
+        if self.on_goal == "new_goal" and self.goal_mode != "random":
+            raise ValueError("env.on_goal=new_goal draws the new goals like goal_mode=random, set env.goal_mode=random")
+        if self.on_goal != "end" and (self.goal_mode == "regions" or self.junction_shaping != 0.0):
+            raise ValueError("env.on_goal respawn / new_goal doesn't support goal regions or junction shaping")
+        self.goal_event = torch.zeros(num_envs, dtype=torch.bool, device=device)  # reached a goal on the last step
+
+        # Several objects per episode (E9), see configs/env/base_env.yaml
+        obj_cfg = cfg.env.get("objects", {})
+        self.num_objects = int(obj_cfg.get("count", 0))
+        self.object_separation = float(obj_cfg.get("min_separation", 0.0))
+        if self.on_goal == "next_object" and (self.num_objects < 2 or self.goal_mode != "random"):
+            raise ValueError("env.on_goal=next_object needs env.objects.count >= 2 and env.goal_mode=random")
+        if self.num_objects and (self.goal_mode != "random" or self.on_goal in ("respawn", "new_goal")
+                                 or cfg.env.get("room_set", None)):
+            raise ValueError("env.objects needs goal_mode=random, one room, and on_goal end or next_object")
+        object_colours = list(obj_cfg.get("colours", []))
+        if self.num_objects > len(object_colours):
+            raise ValueError(f"env.objects.count={self.num_objects} needs as many colours, got {len(object_colours)}")
+        self.object_colours = torch.tensor(np.asarray(object_colours[:self.num_objects], dtype=np.float32).reshape(-1, 3),
+                                           device=device)                                       # (K, 3)
+        self.object_pos     = torch.zeros(num_envs, self.num_objects, 2, dtype=torch.float32, device=device)  # (E, K, 2)
+        self.target         = torch.zeros(num_envs, dtype=torch.long, device=device)            # current target index
+        self.object_seen    = torch.zeros(num_envs, self.num_objects, dtype=torch.bool, device=device)  # hit by a ray this episode
+        self.target_seen    = torch.zeros(num_envs, dtype=torch.bool, device=device)            # seen before it was drawn
+        self.target_visible = torch.zeros(num_envs, dtype=torch.bool, device=device)            # in view in this observation
 
         # -- Colours --
         self.colour_mode = cfg.env.get("colour_mode", "global")
@@ -192,7 +230,8 @@ class NavigationEnv(gym.Env):
         self.goal_info = info_cfg.goal_info
         self.position_info = info_cfg.position_info
         self.goal_grid = bool(info_cfg.goal_grid)
-        self.goal_dim, self.position_dim, self.goal_grid_dim, self.cue_dim = information_dims(cfg)
+        (self.goal_dim, self.position_dim, self.goal_grid_dim, self.cue_dim, self.goal_event_dim,
+         self.target_dim) = information_dims(cfg)
         self.cue_info = info_cfg.get("cue_info", "none")
         self.cue_interval = int(info_cfg.get("cue_interval", 1))
         self.cue_phase = info_cfg.get("cue_phase", "start")
@@ -221,7 +260,8 @@ class NavigationEnv(gym.Env):
         self.integrated_pos  = self.agent_pos.clone()                                       # noisy path integration estimate
 
         base_proprio_dim = len(self._base_proprio())
-        proprio_dim = base_proprio_dim + self.goal_dim + self.position_dim + self.goal_grid_dim + self.cue_dim
+        proprio_dim = (base_proprio_dim + self.goal_dim + self.position_dim + self.goal_grid_dim + self.cue_dim
+                       + self.goal_event_dim + self.target_dim)
 
         # Dict observation space: structured ray matrix + flat proprio vector
         self.observation_space = gym.spaces.Dict({
@@ -310,6 +350,8 @@ class NavigationEnv(gym.Env):
         """Pick the goal of every env in mask, after the agent positions are set."""
         if self.goal_mode == "fixed" and self.multi_room:
             self.goal_pos[mask] = self.room_goal_pos[self.room_idx[mask]]
+        elif self.goal_mode == "random" and self.num_objects:
+            self._reset_objects(mask.nonzero(as_tuple=True)[0])
         elif self.goal_mode == "random":
             ids = mask.nonzero(as_tuple=True)[0]
             rooms = self.room_idx[ids]
@@ -327,16 +369,86 @@ class NavigationEnv(gym.Env):
             self.goal_pos[mask] = self.goal_points[idx[mask]]
             self.cue_colour[mask] = self.cue_colours[idx[mask] % len(self.cue_colours)]
 
+    def _reset_objects(self, ids: torch.Tensor):
+        """
+        Objects of every env in ids (E9), after the agent positions are set: num_objects points of the spawn regions,
+        pairwise at least object_separation apart and min_goal_distance from the agent, and a random first target.
+        """
+        n, K = len(ids), self.num_objects
+        if n == 0:
+            return
+        pos = self.spawn_sampler.sample(n * K).view(n, K, 2)                              # (n, K, 2)
+        apart = torch.eye(K, dtype=torch.bool, device=self.device)                        # an object isn't near itself
+        # Rejection sampling, as _reset_goals: redraw every object that is too close to another one or to the agent
+        for _ in range(InitialPositionSampler.MAX_RESAMPLES):
+            gap = torch.cdist(pos, pos).masked_fill(apart, float("inf"))                  # (n, K, K)
+            bad = ((gap < self.object_separation).any(dim=-1)
+                   | (torch.norm(pos - self.agent_pos[ids][:, None, :], dim=-1) < self.min_goal_distance))  # (n, K)
+            if not bad.any():
+                break
+            pos[bad] = self.spawn_sampler.sample(int(bad.sum()))
+        target = torch.randint(0, K, (n,), device=self.device)
+        self.object_pos[ids]  = pos
+        self.target[ids]      = target
+        self.goal_pos[ids]    = pos[torch.arange(n, device=self.device), target]
+        self.object_seen[ids] = False
+        self.target_seen[ids] = False   # nothing is seen before the episode's first observation
+
+    def _next_target(self, mask: torch.Tensor):
+        """on_goal=next_object: another of the episode's objects becomes the target of every env in mask, uniform over
+        the K - 1 it didn't just reach. The agent and the objects stay where they are."""
+        ids = mask.nonzero(as_tuple=True)[0]
+        shift = torch.randint(1, self.num_objects, (len(ids),), device=self.device)        # 1..K-1, never the same
+        self.target[ids] = (self.target[ids] + shift) % self.num_objects
+        self.goal_pos[ids] = self.object_pos[ids, self.target[ids]]
+        self.target_seen[ids] = self.object_seen[ids, self.target[ids]]
+
     def _reset_information(self, mask: torch.Tensor):
         self.goal_seen[mask]      = False
         self.goal_age[mask]       = 0.0
         self.last_seen_goal[mask] = 0.0
         self.frozen_goal[mask]    = 0.0
         self.integrated_pos[mask] = self.agent_pos[mask]
+        self.goal_event[mask]     = False
         if self.cue_phase == "random":
             # Drawn only in random mode, so start-phase runs keep their random stream
             offset = torch.randint(0, self.cue_interval, (self.num_envs,), device=self.device)
             self.cue_offset[mask] = offset[mask]
+
+    def _new_trial(self, mask: torch.Tensor):
+        """
+        Next trial in the same layout for every env in mask, which just reached its goal (on_goal respawn / new_goal).
+        respawn: the goal stays, the agent restarts at a random point at least min_goal_distance from it, as at an
+        episode start. new_goal: the agent stays, the goal is redrawn as at an episode start (min_goal_distance from
+        the agent). The episode's step count, layout and colours stay.
+        """
+        if not mask.any():
+            return
+        if self.on_goal == "respawn":
+            ids = mask.nonzero(as_tuple=True)[0]
+            rooms = self.room_idx[ids]
+            pos = self.sample_positions(rooms)
+            # Rejection sampling, as _reset_goals: keep the new start at least min_goal_distance from the goal
+            for _ in range(InitialPositionSampler.MAX_RESAMPLES):
+                close = torch.norm(pos - self.goal_pos[ids], dim=-1) < self.min_goal_distance
+                if not close.any():
+                    break
+                pos[close] = self.sample_positions(rooms[close])
+            self.agent_pos[ids]        = pos
+            self.facing_direction[ids] = torch.empty(len(ids), device=self.device).uniform_(0, 2 * torch.pi)
+            self.last_speed[ids]       = 0.0
+            self.last_turning[ids]     = 0.0
+            self.integrated_pos[ids]   = pos   # a noisy grid restarts from the truth, as at an episode start
+        elif self.on_goal == "next_object":
+            self._next_target(mask)
+        else:
+            self._reset_goals(mask)
+        # The last sighting belongs to the trial that ended: seen from a start the agent left (respawn) or of a goal
+        # that moved (new_goal)
+        self.goal_seen[mask]      = False
+        self.goal_age[mask]       = 0.0
+        self.last_seen_goal[mask] = 0.0
+        self.frozen_goal[mask]    = 0.0
 
     def _reset_junction(self, mask: torch.Tensor):
         """Junction flag and shaping potential of every env in mask, after the agent positions are set."""
@@ -418,13 +530,22 @@ class NavigationEnv(gym.Env):
         # The box alone misses corner-cutting agents, which then kept a nonzero Φ in the rooms (fixed Nov 17)
         self.past_junction    |= self.at_junction()
 
-        intersections, distances, d_unit, wall_idx = self.ray_cast.scan(self.agent_pos, self.facing_direction)
-        obs = self.get_observations(intersections, distances, d_unit, wall_idx)
-
+        # Outcome before the observation: with several goals per episode the next trial starts in this step, and the
+        # returned observation must show it. Neither test touches what get_observations reads or writes
         dist_to_goal = torch.norm(self.agent_pos - self.goal_pos, dim=-1)
         success = dist_to_goal <= self.goal_radius
         failure = self.entered_wrong_region() & ~success
         terminated = success | failure
+
+        if self.on_goal != "end":
+            # A goal starts the next trial in the same layout instead of ending the episode (E8)
+            self.goal_event = success.clone()
+            terminated = failure
+            self._new_trial(success)
+            dist_to_goal = torch.norm(self.agent_pos - self.goal_pos, dim=-1)
+
+        intersections, distances, d_unit, wall_idx = self.ray_cast.scan(self.agent_pos, self.facing_direction)
+        obs = self.get_observations(intersections, distances, d_unit, wall_idx)
 
         reward = self.compute_reward(success, collided)
         if self.junction_shaping != 0.0:
@@ -440,6 +561,9 @@ class NavigationEnv(gym.Env):
             "last_turning": action[:,0],
             "last_speed": action[:,1],
             "success": success,
+            "goal_event": self.goal_event,   # a goal that started a new trial (on_goal respawn / new_goal), else False
+            "target_seen": self.target_seen,         # E9: the current target was seen before it was drawn
+            "target_visible": self.target_visible,   # E9: the current target is in view in the returned observation
             "collided": collided,
             "room": self.goal_region_index(),   # goal region the agent is in, -1 for none (E2 confusion matrix)
         }
@@ -606,6 +730,10 @@ class NavigationEnv(gym.Env):
                          else torch.zeros(self.num_envs, self.goal_grid_dim, dtype=torch.float32, device=self.device))
         if self.cue_dim:
             feats.append(self.cue_features())
+        if self.goal_event_dim:
+            feats.append(self.goal_event.float()[:, None])   # (E, 1)
+        if self.target_dim:
+            feats.append(torch.nn.functional.one_hot(self.target, self.target_dim).float())   # (E, K)
         return feats
 
     def cue_features(self) -> torch.Tensor:
@@ -639,6 +767,9 @@ class NavigationEnv(gym.Env):
         dist_sq_to_goal = ((closest - self.goal_pos[:, None, :]) ** 2).sum(dim=-1)    # (E, R)
 
         goal_hit = (dist_sq_to_goal <= self.goal_visual_radius ** 2) & (t_goal < wall_dist)
+        target_hit = goal_hit
+        if self.num_objects:
+            goal_hit, target_hit, object_hit_pos, object_rgb = self.object_rays(d_unit, wall_dist, max_range)
         wall_hit = wall_hit & ~goal_hit
 
         rays = torch.zeros(self.num_envs, 7, self.num_rays,
@@ -648,13 +779,17 @@ class NavigationEnv(gym.Env):
         rays[:, 2, :] = wall_hit.float()
         rays[:, 3, :] = torch.where(no_hit, torch.ones_like(distances), distances / max_range)
 
-        goal_pos_exp = self.goal_pos[:, None, :].expand(self.num_envs, self.num_rays, 2)
+        goal_pos_exp = (object_hit_pos if self.num_objects
+                        else self.goal_pos[:, None, :].expand(self.num_envs, self.num_rays, 2))
         sample_pts = torch.where(goal_hit[:, :, None], goal_pos_exp, intersections)
         rgb = self.ray_colours(sample_pts, wall_idx, goal_hit)
         rgb = torch.where(no_hit[:, :, None], torch.zeros_like(rgb), rgb) # No wall or goal, Black
+        if self.num_objects:
+            # Every object in its own colour, also on rays that reach no wall (their colour is the object's identity)
+            rgb = torch.where(goal_hit[:, :, None], object_rgb, rgb)
         rays[:, 4:, :] = rgb.permute(0, 2, 1)
 
-        self.update_goal_memory(goal_hit)
+        self.update_goal_memory(target_hit)   # the last-seen goal slots follow the current target only
 
         # Proprioceptive + information slots
         proprio = torch.cat([
@@ -663,6 +798,35 @@ class NavigationEnv(gym.Env):
         ], dim=-1)  # (E, proprio_dim)
 
         return {"rays": rays, "proprio": proprio}
+
+    def object_rays(self, d_unit: torch.Tensor, wall_dist: torch.Tensor, max_range: float):
+        """
+        E9: the goal's ray-disk test for every object, (E, K, R), in front of the wall; on every ray the nearest object
+        is the one seen. Updates object_seen and target_visible. Returns (any object hit (E, R), current target hit
+        (E, R), position of the hit object (E, R, 2), its colour (E, R, 3)).
+        """
+        to_obj = self.object_pos[:, :, None, :] - self.agent_pos[:, None, None, :]                  # (E, K, 1, 2)
+        t_obj = (to_obj * d_unit[:, None]).sum(dim=-1).clamp(0.0, max_range)                        # (E, K, R)
+        closest = self.agent_pos[:, None, None, :] + t_obj[..., None] * d_unit[:, None]             # (E, K, R, 2)
+        dist_sq = ((closest - self.object_pos[:, :, None, :]) ** 2).sum(dim=-1)                     # (E, K, R)
+        hit = (dist_sq <= self.goal_visual_radius ** 2) & (t_obj < wall_dist[:, None, :])           # (E, K, R)
+        nearest = torch.where(hit, t_obj, torch.full_like(t_obj, float("inf"))).argmin(dim=1)      # (E, R)
+        any_hit = hit.any(dim=1)                                                                    # (E, R)
+        target_hit = any_hit & (nearest == self.target[:, None])                                    # (E, R)
+        hit_pos = self.object_pos.gather(1, nearest[..., None].expand(-1, -1, 2))                   # (E, R, 2)
+        rgb = self.object_colours[nearest]                                                          # (E, R, 3)
+        seen_k = (hit & (torch.arange(self.num_objects, device=self.device)[None, :, None] == nearest[:, None, :])
+                  ).any(dim=-1)                                                                     # (E, K) nearest on some ray
+        self.object_seen |= seen_k
+        self.target_visible = target_hit.any(dim=-1)
+        return any_hit, target_hit, hit_pos, rgb
+
+    def draw_objects(self, surface, scale, screen, padding):
+        """E9: every object in its colour, the current target of env 0 larger."""
+        for k in range(self.num_objects):
+            colour = tuple(int(c * 255) for c in self.object_colours[k].tolist())
+            radius = 10 if k == int(self.target[0]) else 6
+            pygame.draw.circle(surface, colour, w2s(self.object_pos[0, k], scale, screen, padding), radius)
 
     def render(self, obs, title, mode="human"):
 
@@ -695,6 +859,7 @@ class NavigationEnv(gym.Env):
                             w2s(self.agent_pos[0], scale, _SCREEN, _PADDING), 6)
         pygame.draw.circle(self.screen, (0, 255, 0),
                               w2s(self.goal_pos[0], scale, _SCREEN, _PADDING), 8)
+        self.draw_objects(self.screen, scale, _SCREEN, _PADDING)
 
         intersect, _, _, _ = self.ray_cast.scan(self.agent_pos, self.facing_direction)
         agent_screen = w2s(self.agent_pos[0], scale, _SCREEN, _PADDING)
@@ -730,6 +895,7 @@ class NavigationEnv(gym.Env):
                            w2s(self.agent_pos[0], scale, _SCREEN, _PADDING), 6)
         pygame.draw.circle(self._rec_screen, (0, 255, 0),
                            w2s(self.goal_pos[0], scale, _SCREEN, _PADDING), 8)
+        self.draw_objects(self._rec_screen, scale, _SCREEN, _PADDING)
 
         intersect, _, _, _ = self.ray_cast.scan(self.agent_pos, self.facing_direction)
         agent_screen = w2s(self.agent_pos[0], scale, _SCREEN, _PADDING)
@@ -745,7 +911,8 @@ class NavigationEnv(gym.Env):
     def record_rollout(self, backbone_type, agent, steps, cfg: DictConfig):
         if backbone_type != "mlp": # Recurrent backbones (lstm, gru)
             return self.record_recurrent_rollout(agent, cfg.backbone.lstm_num_layers,
-                                                  cfg.backbone.lstm_backbone_feature_dim, steps)
+                                                  getattr(agent, "state_size", cfg.backbone.lstm_backbone_feature_dim),
+                                                  steps)
         else:
             return self.record_mlp_rollout(agent, steps)
 

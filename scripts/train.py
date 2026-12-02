@@ -3,6 +3,8 @@ Training script for the whole ablation
 
 """
 import sys
+import copy
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -19,6 +21,7 @@ save_video, create_buffer, create_algorithm, create_environment, seed_metric_sum
 evaluate_transfer, transfer_cfg, training_range)
 from envs import (NavigationEnv, FrameStackWrapper, compute_num_rays, compute_proprio_dim)
 from utils.rollout_video import FPS, record
+from utils.metrics import evaluate_goal_latencies
 
 
 import torch
@@ -47,6 +50,9 @@ def variant_name(cfg: DictConfig):
         f"ginfo:{info.goal_info}_pinfo:{info.position_info}_ggrid:{info.goal_grid}_"
         f"fov:{cfg.env.fov}_act:{cfg.env.action_type}"
         + (f"{cfg.env.discrete_actions}" if cfg.env.action_type == "discrete" else "")
+        # How the continuous policy keeps to the action bounds; only when not clip, so earlier folders keep their names
+        + (f"-{ {'bound_loss': 'bl', 'tanh': 'tanh', 'beta': 'beta', 'capg': 'capg'}[cfg.head.action_bound]}"
+           if cfg.env.action_type == "continuous" and cfg.head.get("action_bound", "clip") != "clip" else "")
         + f"_cpen:{cfg.env.collision_penalty}_gamma:{cfg.env.gamma}_ep:{cfg.algorithm.max_steps}_"
         f"mask:{'-'.join(map(str, cfg.observation.masked_channels)) or 'none'}_"
         f"width:{cfg.backbone.backbone_hidden_sizes[-1]}_lr:{cfg.algorithm.lr}"
@@ -54,6 +60,10 @@ def variant_name(cfg: DictConfig):
            # Loop closure routing inside the aux value, so e4_promotion's matched reference (aux off) drops it
            # with the coefficients. Only when not full, so earlier aux folders keep their names
            + (f"-{lc_grad}" if lc_grad != "full" else "")
+           # Loop closure thresholds, only when not E4's 20 / 40, so earlier aux folders keep their names.
+           # Short: an E8 LSTM's name with loop closure is ~255 bytes already
+           + (f"-e{cfg.head.auxiliary_head.eta1:g}-{cfg.head.auxiliary_head.eta2:g}"
+              if (cfg.head.auxiliary_head.eta1, cfg.head.auxiliary_head.eta2) != (20.0, 40.0) else "")
            if cfg.head.auxiliary_head.enabled else "")
         # Only when they differ from the default, so the folders of earlier sweeps keep their names
         + (f"_depth:{depth}" if depth != 2 else "")
@@ -66,6 +76,12 @@ def variant_name(cfg: DictConfig):
         + ("_modact:True" if cfg.module_output_activation else "")
         # Fixed sensor range (E6 transfer), in world units
         + (f"_range:{cfg.env.max_range:g}" if cfg.env.get("range_type") == "fixed" else "")
+        # Several goals per episode (E8): respawn / new_goal, and the goal event slot (its own switch, see base_env.yaml)
+        + (f"_og:{cfg.env.on_goal}" if cfg.env.get("on_goal", "end") != "end" else "")
+        + ("_gev" if info.get("goal_event_slot", False) else "")
+        # Several objects fetched in turn (E9): how many, and the target colour slot
+        + (f"_obj:{cfg.env.objects.count}" if cfg.env.get("objects", {}).get("count", 0) else "")
+        + ("_tgt" if info.get("target_slot", False) and cfg.env.get("objects", {}).get("count", 0) else "")
         # Distance encoding (E5): sin8 / rff8s4 / lin8
         + (f"_denc:{ {'sinusoid': 'sin', 'rff': 'rff', 'linear': 'lin'}[enc.kind]}{enc.bands}"
            + (f"s{enc.sigma:g}" if enc.kind == "rff" else "") if enc is not None and enc.kind != "none" else "")
@@ -73,7 +89,23 @@ def variant_name(cfg: DictConfig):
         # samples for the MLP (default 256)
         + (f"_mb:{cfg.algorithm.minibatch_size}" if recurrent and cfg.algorithm.minibatch_size != 64 else "")
         + (f"_bs:{cfg.algorithm.mini_batch_size}" if not recurrent and cfg.algorithm.mini_batch_size != 256 else "")
+        + fix_name(cfg)
     )
+
+def fix_name(cfg: DictConfig) -> str:
+    """
+    LSTM training fixes (reports/E8 LSTM training failure.md) as one short token, since an LSTM's E8 name is already
+    ~244 bytes: _fx: + o (weight_init orthogonal) + s (backbone.obs_skip) + c / i (backbone.layer_norm cell / input)
+    + a (backbone.separate_critic) + v (algorithm.value_norm), e.g. _fx:osc. Empty without any, so earlier folders
+    keep their names
+    """
+    recurrent = cfg.backbone.name != "mlp"
+    letters = (("o" if cfg.get("weight_init", "default") == "orthogonal" else "")
+               + ("s" if recurrent and cfg.backbone.get("obs_skip", False) else "")
+               + ({"none": "", "cell": "c", "input": "i"}[cfg.backbone.get("layer_norm", "none")] if recurrent else "")
+               + ("a" if recurrent and cfg.backbone.get("separate_critic", False) else "")
+               + ("v" if cfg.algorithm.get("value_norm", False) else ""))
+    return f"_fx:{letters}" if letters else ""
 
 def run_room(cfg: DictConfig):
     """
@@ -108,6 +140,15 @@ def run_names(cfg: DictConfig):
     # limit get the short keys (e4_promotion.STORAGE_ALIASES), so every earlier folder keeps its name
     if len(storage_name.encode()) > 255:
         storage_name = storage_name.replace("_grid_cell:", "_gc:", 1).replace("_auxiliary_head:", "_ah:", 1)
+    # Then frame_stack (fs) and the loop closure routing in the aux value (backbone -> bb): an E8 LSTM's name with
+    # loop closure is 270 bytes
+    if len(storage_name.encode()) > 255:
+        storage_name = re.sub(r"(_aux:[^_]*)-backbone", r"\1-bb", storage_name.replace("_frame_stack:", "_fs:", 1))
+    # Then the values continuous (cont) and next_object (nobj): an E9 LSTM's name with loop closure is 266 bytes.
+    # The name parsers map them back (e4_promotion.STORAGE_VALUE_ALIASES)
+    if len(storage_name.encode()) > 255:
+        storage_name = (storage_name.replace("_act:continuous", "_act:cont", 1)
+                        .replace("_og:next_object", "_og:nobj", 1))
     if len(storage_name.encode()) > 255:
         raise ValueError(f"Storage name is {len(storage_name.encode())} bytes, the limit is 255: {storage_name}")
     return architecture_name, storage_name
@@ -153,6 +194,12 @@ def main(cfg: DictConfig):
                               f"cue_info:{cfg.env.information.get('cue_info', 'none')}",
                               f"cue_phase:{cfg.env.information.get('cue_phase', 'start')}",
                               f"fov:{cfg.env.fov}", f"action:{cfg.env.action_type}",
+                              f"action_bound:{cfg.head.get('action_bound', 'clip')}",
+                              f"weight_init:{cfg.get('weight_init', 'default')}",
+                              f"obs_skip:{cfg.backbone.get('obs_skip', False)}",
+                              f"layer_norm:{cfg.backbone.get('layer_norm', 'none')}",
+                              f"separate_critic:{cfg.backbone.get('separate_critic', False)}",
+                              f"value_norm:{cfg.algorithm.get('value_norm', False)}",
                               f"room_set:{cfg.env.get('room_set', None)}",
                               f"distance_encoding:{OmegaConf.select(cfg, 'observation.distance_encoding.kind', default='none')}"],
                         sync_tensorboard=True, reinit=True, mode=cfg.wandb.mode):
@@ -192,8 +239,16 @@ def main(cfg: DictConfig):
         # A run on several layouts (env.room_set) draws its video and scores its final metrics in room_path alone,
         # with the training sensor: the navmesh behind SPL and DTW is one room's
         final_cfg = cfg
+        multi_goal = cfg.env.get("on_goal", "end") != "end"
         if cfg.env.get("room_set", None):
             final_cfg = transfer_cfg(cfg, cfg.env.room_path, training_range(cfg))
+        elif multi_goal:
+            # CR, SPL, DTW and the video score one goal per episode (E8), comparable with single-goal runs; the
+            # goal event slot stays allocated, at 0 (transfer_cfg does the same for room_set runs and transfer)
+            final_cfg = copy.deepcopy(cfg)
+            with open_dict(final_cfg):
+                final_cfg.env.on_goal = "end"
+        if final_cfg is not cfg:
             env = create_environment(cfg=final_cfg, agent=agent, num_rays=num_rays, ray_dim=ray_dim,
                                      num_envs=cfg.env.num_envs, device=device)
 
@@ -228,6 +283,14 @@ def main(cfg: DictConfig):
         # Final results on the run itself (AUC, CR, SPL, nDTW, ...), so runs can be compared in the W&B table.
         # In the summary, not logged: one value per run would plot as a dot at the step the run happened to end
         wandb.run.summary.update(seed_metric_summary(metrics_dir))
+
+        # E8: latency of every trial in the training layouts with several goals per episode, as trained, once as is
+        # and once with the memory wiped at every goal (same episodes)
+        if multi_goal:
+            latency_env = create_environment(cfg=cfg, agent=agent, num_rays=num_rays, ray_dim=ray_dim,
+                                             num_envs=cfg.env.completion_rate_eps * cfg.env.mean_of_means_runs,
+                                             device=device)
+            wandb.run.summary.update(evaluate_goal_latencies(agent, latency_env, metrics_dir, cfg.backbone.name))
 
         # Zero-shot transfer (E6): best.pt in rooms it never trained in, with its training sensor
         if OmegaConf.select(cfg, "env.transfer.rooms", default=None):

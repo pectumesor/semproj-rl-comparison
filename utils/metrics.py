@@ -18,7 +18,8 @@ Script with metric function to test the performance of trained policies
 def initial_recurrent_state(agent, num_envs, device):
     """Zero (hidden, cell) state of the agent's recurrent backbone (LSTM or GRU)."""
     num_layers = agent.backbone_model.num_layers
-    hidden_size = agent.backbone_model.hidden_size
+    # state_size: twice the backbone's when the critic has its own (backbone.separate_critic)
+    hidden_size = getattr(agent, "state_size", agent.backbone_model.hidden_size)
     return (
             torch.zeros((num_layers, num_envs, hidden_size), dtype=torch.float, device=device),
             torch.zeros((num_layers, num_envs, hidden_size), dtype=torch.float, device=device)
@@ -262,6 +263,143 @@ def completion_rate_mlp(agent, env, episodes, json_path):
 
     return score_episodes(trajectories, np.concatenate(success_all), np.concatenate(lengths_all),
                           np.concatenate(starts_all), np.concatenate(goals_all), json_path, env.unwrapped.goal_radius)
+
+GOAL_LATENCY_MAX_GOALS = 16   # trials kept per episode (E8), later goals are counted but not scored
+
+@torch.no_grad()
+def goal_latencies(agent, env, recurrent: bool, wipe_at_goal: bool = False, max_goals: int = GOAL_LATENCY_MAX_GOALS):
+    """
+    E8 (env.on_goal respawn / new_goal): normalised latency of every trial of env.num_envs episodes, one batch.
+
+        ℓ_k = t_k * max_speed / d_k
+
+    t_k the steps of trial k (from the episode start or goal k - 1 to goal k), d_k the navmesh shortest path from
+    where trial k started to its goal, in that env's layout: 1 = a straight walk at full speed. Memory shows as
+    ℓ_k falling with k (Mirowski et al. 2017's "Latency 1 : > 1").
+
+    wipe_at_goal zeroes the recurrent state (or fills the frame stack with the newest frame) at every goal, so each
+    trial starts without memory of the earlier ones: the same checkpoint on the same layouts, the causal check.
+    Returns (latency (E, max_goals) with NaN where goal k wasn't reached, goals (E,) reached in the episode,
+    seen (E, max_goals) and visible (E, max_goals)). With objects (E9), seen says the trial's target had been seen
+    before it was drawn and visible that it was in view when drawn; without objects both are False.
+    """
+    base = env.unwrapped
+    if base.on_goal == "end":
+        raise ValueError("goal_latencies needs env.on_goal respawn or new_goal")
+    num_envs, device = env.num_envs, env.device
+    obs, _ = env.reset()
+    state = initial_recurrent_state(agent, num_envs, device) if recurrent else None
+    done = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+    # Trial k of an env: where it started, its goal and its layout, and how many steps it took
+    trial_start = base.agent_pos.clone()
+    trial_goal  = base.goal_pos.clone()
+    trial_step  = torch.zeros(num_envs, dtype=torch.long, device=device)
+    trial_seen    = base.target_seen.clone()      # E9: the trial's target was seen before it was drawn
+    trial_visible = base.target_visible.clone()   # E9: and in view when it was drawn
+    goals = torch.zeros(num_envs, dtype=torch.long, device=device)
+    trials = []   # (env, k, steps, start, goal, seen, visible)
+
+    for step in range(1, base.max_steps + 1):
+        if recurrent:
+            action, state = agent.predict_action(obs, state, done)
+        else:
+            action = agent.predict_action(obs)
+        obs, _, terminated, truncated, info = env.step(action)
+        event = info["goal_event"].clone()
+        done = terminated | truncated
+
+        for i in event.nonzero(as_tuple=True)[0].tolist():
+            if goals[i] < max_goals:
+                trials.append((i, int(goals[i]), step - int(trial_step[i]),
+                               trial_start[i].cpu().numpy().copy(), trial_goal[i].cpu().numpy().copy(),
+                               bool(trial_seen[i]), bool(trial_visible[i])))
+        goals += event.long()
+        # The next trial starts where the env put the agent and the goal after the event
+        trial_start[event] = base.agent_pos[event]
+        trial_goal[event]  = base.goal_pos[event]
+        trial_step[event]  = step
+        trial_seen[event]    = base.target_seen[event]
+        trial_visible[event] = base.target_visible[event]
+
+        if wipe_at_goal:
+            if recurrent:
+                done = done | event   # read by the next predict_action as an episode start: the state is zeroed
+            elif hasattr(env, "forget"):
+                obs = env.forget(event)
+        if done.all():
+            break
+
+    latency = np.full((num_envs, max_goals), np.nan)
+    seen = np.zeros((num_envs, max_goals), dtype=bool)
+    visible = np.zeros((num_envs, max_goals), dtype=bool)
+    room_paths = [base.room_paths[int(k)] for k in base.room_idx.cpu().tolist()]
+    for i, k, steps, start, goal, was_seen, was_visible in trials:
+        shortest = path_length(generate_reference_trajectory(room_paths[i], start=start, end=goal, log=False))
+        latency[i, k] = steps * base.max_speed / max(shortest, 1e-8)
+        seen[i, k], visible[i, k] = was_seen, was_visible
+    return latency, goals.cpu().numpy(), seen, visible
+
+def latency_ratio(latency: np.ndarray) -> float:
+    """
+    Geometric mean over episodes with at least 2 goals of ℓ_1 / mean(ℓ_2, ...): > 1 when later trials are quicker
+    than the first (memory), 1 when every trial is a fresh search. NaN without such an episode.
+    """
+    later = np.nanmean(latency[:, 1:], axis=1) if latency.shape[1] > 1 else np.full(len(latency), np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = latency[:, 0] / later
+    ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+    return float(np.exp(np.log(ratio).mean())) if len(ratio) else float("nan")
+
+def seen_latency_summary(latency: np.ndarray, seen: np.ndarray, visible: np.ndarray, name: str = "") -> dict:
+    """
+    E9: median latency of the trials whose target had been seen before it was drawn and of the unseen ones (the
+    episode's first trial is always unseen), their ratio unseen / seen (> 1 when the agent uses what it saw), and the
+    share of trials whose target was in view when drawn (a task that needs no memory has it near 1).
+    """
+    reached = np.isfinite(latency)
+    lat_seen, lat_unseen = latency[reached & seen], latency[reached & ~seen]
+    med_seen = float(np.median(lat_seen)) if len(lat_seen) else float("nan")
+    med_unseen = float(np.median(lat_unseen)) if len(lat_unseen) else float("nan")
+    return {f"Latency Seen{name}": med_seen, f"Latency Unseen{name}": med_unseen,
+            f"Seen Latency Ratio{name}": med_unseen / med_seen if med_seen > 0 else float("nan"),
+            f"Seen Trial Share{name}": float(seen[reached].mean()) if reached.any() else float("nan"),
+            f"Visible at Draw Share{name}": float(visible[reached].mean()) if reached.any() else float("nan")}
+
+def evaluate_goal_latencies(agent, env, storage_path, backbone_type) -> dict:
+    """
+    E8: goal_latencies of best.pt with and without wiping memory at every goal, on the same episodes (torch is
+    reseeded before both, so starts, goals and layouts match). Saves lat_values.npy / lat_wiped_values.npy (E, K)
+    and goals_values.npy / goals_wiped_values.npy (E,) to storage_path, returns the summary for W&B.
+    """
+    recurrent = backbone_type != "mlp"
+    storage_path = Path(storage_path)
+    storage_path.mkdir(parents=True, exist_ok=True)
+    summary = {}
+    seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+    for suffix, wipe in (("", False), ("_wiped", True)):
+        torch.manual_seed(seed)
+        latency, goals, seen, visible = goal_latencies(agent, env, recurrent, wipe_at_goal=wipe)
+        np.save(storage_path / f"lat{suffix}_values.npy", latency)
+        np.save(storage_path / f"goals{suffix}_values.npy", goals)
+        name = " (wiped)" if wipe else ""
+        summary[f"Goals per Episode{name}"] = float(goals.mean())
+        summary[f"Latency Ratio{name}"] = latency_ratio(latency)
+        if env.unwrapped.num_objects:
+            # E9: targets seen before they were drawn against unseen ones (memory), and how often a target was in
+            # view when drawn (the shortcut audit)
+            np.save(storage_path / f"seen{suffix}_values.npy", seen)
+            np.save(storage_path / f"visible{suffix}_values.npy", visible)
+            seen_summary = seen_latency_summary(latency, seen, visible, name)
+            summary.update(seen_summary)
+            print(f"[Metrics] seen / unseen latency{name}={seen_summary[f'Latency Seen{name}']:.2f} / "
+                  f"{seen_summary[f'Latency Unseen{name}']:.2f} "
+                  f"visible at draw{name}={seen_summary[f'Visible at Draw Share{name}']:.2f}")
+        for k in range(min(5, latency.shape[1])):
+            reached = np.isfinite(latency[:, k])
+            summary[f"Latency Goal {k + 1}{name}"] = float(np.median(latency[reached, k])) if reached.any() else float("nan")
+        print(f"[Metrics] goals/episode{name}={goals.mean():.2f} latency ratio{name}={summary[f'Latency Ratio{name}']:.3f}")
+    return summary
 
 def _resample_polyline(points: np.ndarray, n_points: int) -> np.ndarray:
     """Resample a polyline to exactly `n_points`, evenly spaced by arc length (endpoints kept)."""

@@ -13,7 +13,7 @@ from tqdm import tqdm
 import torch.nn.functional as F
 
 from models.agents import PPOAgent, RecurrentPPOAgent
-from models.heads import CategoricalPolicyHead
+from models.heads import CategoricalPolicyHead, BetaPolicyHead
 from .early_stopping import ConvergenceMonitor
 
 # np.trapezoid only exists from numpy 2.0 on, environment.yaml pins numpy<2.0 (np.trapz)
@@ -36,6 +36,7 @@ class PPOUpdateStats:
     grad_norms: dict = None
     loop_positive_rate: float = 0
     clip_fraction: float = 0
+    mean_bound_loss: float = 0   # head.action_bound: bound_loss, else 0
     explained_variance: float = 0
     max_kl: float = 0
     kl_break: bool = False
@@ -102,6 +103,13 @@ class MLPPPO(PPO):
         # -- Early Stopping --
         self.early_stopper = ConvergenceMonitor(cfg.algorithm.early_stopping)
 
+        # With several goals per episode (env.on_goal, E8) every eval episode runs to the time limit, so the eval
+        # score is goals per episode, not a rate: early stopping's 0.95 threshold would stop at the first goal
+        self.multi_goal = cfg.env.get("on_goal", "end") != "end"
+        if self.multi_goal and cfg.algorithm.early_stopping.enabled:
+            raise ValueError("env.on_goal respawn / new_goal needs algorithm.early_stopping.enabled=false")
+        self.eval_score_name = "Eval Goals per Episode" if self.multi_goal else "Eval Success Rate"
+
         # -- Auxiliary Flag --
         self.aux_flag = cfg.head.auxiliary_head.enabled
         self.depth_coeff = cfg.head.auxiliary_head.depth_coeff
@@ -122,8 +130,13 @@ class MLPPPO(PPO):
 
         self.optimizer = optim.Adam(params=self.agent.parameters(), lr=self.learning_rate)
 
-        # Discrete policies have no Gaussian (mu, std), their KL is estimated from the log-prob ratio
-        self.discrete = isinstance(self.agent.actor, CategoricalPolicyHead)
+        # Discrete and Beta policies have no Gaussian (mu, std), their KL is estimated from the log-prob ratio
+        self.discrete = isinstance(self.agent.actor, (CategoricalPolicyHead, BetaPolicyHead))
+
+        # head.action_bound: bound_loss penalises the clipped Gaussian's mean beyond the action bounds
+        self.bound_loss_coeff = (cfg.head.get("bound_loss_coeff", 0.01)
+                                 if cfg.head.get("action_bound", "clip") == "bound_loss"
+                                 and cfg.env.get("action_type", "continuous") == "continuous" else 0.0)
 
         # Learning curve and AUC of the last train() call, saved by train.py next to the metrics
         self.eval_success_curve = []
@@ -256,6 +269,15 @@ class MLPPPO(PPO):
             depth_loss = F.mse_loss(dist_pred, dist_labels)
             return depth_loss
 
+    def compute_bound_loss(self, mu_batch):
+        """
+        Mean over samples of sum_d (relu(mu_d - high_d)^2 + relu(low_d - mu_d)^2), rl_games' bounds loss: 0 inside the
+        action bounds, and outside them the one gradient on the mean that doesn't vanish when every sample clamps
+        to the same action (head.action_bound: bound_loss).
+        """
+        excess = F.relu(mu_batch - self.agent.action_high).pow(2) + F.relu(self.agent.action_low - mu_batch).pow(2)
+        return excess.sum(dim=-1).mean()
+
     def compute_kl(self, old_mu_batch, old_std_batch, mu_batch, std_batch, logp_batch, old_logp_batch):
         if self.discrete:
             # k3 estimator of KL(old||new) (Schulman, "Approximating KL Divergence"): unbiased, always >= 0
@@ -303,6 +325,7 @@ class MLPPPO(PPO):
         mean_loop_closure_loss = 0
         mean_train_rew = 0
         mean_clip_fraction = 0
+        mean_bound_loss = 0
         num_updates = 0
 
         flat_ret = rollout_batch.ret.reshape(-1)
@@ -354,6 +377,10 @@ class MLPPPO(PPO):
             depth_loss = self.compute_aux_loss(obs_batch)
             aux_loss = self.depth_coeff * depth_loss
             task_loss = surrogate_loss + self.val_coeff * value_loss + self.entropy_coeff * entropy_loss
+            if self.bound_loss_coeff:
+                bound_loss = self.compute_bound_loss(mu_batch)
+                task_loss = task_loss + self.bound_loss_coeff * bound_loss
+                mean_bound_loss += bound_loss.item()
             loss = self.task_coeff * task_loss + aux_loss
 
             self.optimizer.zero_grad()
@@ -381,6 +408,7 @@ class MLPPPO(PPO):
         mean_depth_loss /= num_updates
         mean_train_rew /= num_updates
         mean_clip_fraction /= num_updates
+        mean_bound_loss /= num_updates
 
         return PPOUpdateStats(
             mean_kl=mean_kl,
@@ -391,6 +419,7 @@ class MLPPPO(PPO):
             mean_depth_loss=mean_depth_loss,
             mean_train_rew=mean_train_rew,
             clip_fraction=mean_clip_fraction,
+            mean_bound_loss=mean_bound_loss,
             explained_variance=explained_variance,
             max_kl=max_kl,
             kl_break=kl_break,
@@ -407,7 +436,7 @@ class MLPPPO(PPO):
         num_envs = self.eval_env.num_envs
         returns = torch.zeros(num_envs, device=self.device)
         lengths = torch.zeros(num_envs, device=self.device)
-        success = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
+        goals   = torch.zeros(num_envs, device=self.device)
         active  = torch.ones(num_envs, dtype=torch.bool, device=self.device)
 
         self.agent.eval()
@@ -420,11 +449,13 @@ class MLPPPO(PPO):
 
                 returns += reward * active
                 lengths += active
-                success |= info["success"] & active  # terminated also covers failures (wrong goal region)
+                # terminated also covers failures (wrong goal region). A success ends the episode (at most one
+                # goal, so the mean is the success rate) unless env.on_goal starts a new trial (goals per episode)
+                goals   += (info["success"] & active).float()
                 active &= ~(terminated | truncated)
 
         self.agent.train()
-        return returns.mean().item(), lengths.float().mean().item(), success.float().mean().item()
+        return returns.mean().item(), lengths.float().mean().item(), goals.mean().item()
 
     def budget_eval_steps(self):
         """Number of evaluations a run that never stops early does: every eval_interval plus the last iteration."""
@@ -434,8 +465,8 @@ class MLPPPO(PPO):
         """W&B keys of one point of the Curves/* panels."""
         return {
             "Iteration": iteration,
-            "Curves/Eval Success Rate": eval_success_rate,
-            "Curves/Best Eval Success Rate EMA": self.early_stopper.best,
+            f"Curves/{self.eval_score_name}": eval_success_rate,
+            f"Curves/Best {self.eval_score_name} EMA": self.early_stopper.best,
         }
 
     def log_eval_auc(self, eval_steps, mean_eval_success_rates):
@@ -446,6 +477,9 @@ class MLPPPO(PPO):
         A run that stops early is padded with its last success rate up to the evaluations it would have
         done without early stopping. Otherwise every run is scored over its own horizon, and a fast learner
         that stops early could tie with (or lose to) a slow one that crawls up to the threshold.
+
+        With several goals per episode (env.on_goal) the curve is goals per episode, so the AUC is the mean goals
+        per episode over the budget, not in [0, 1], and compares only runs with the same episode length.
         """
         if len(mean_eval_success_rates) == 0:
             return
@@ -475,7 +509,7 @@ class MLPPPO(PPO):
                                            mean_eval_success_rates[-1]))
 
         # One value per run: in the summary (runs table), logged it would be a single dot at the run's last step
-        wandb.run.summary["Best Eval Success Rate EMA"] = self.early_stopper.best
+        wandb.run.summary[f"Best {self.eval_score_name} EMA"] = self.early_stopper.best
         if eval_steps < budget:
             wandb.run.summary["Early stopping"] = eval_steps * self.eval_interval
 
@@ -541,6 +575,7 @@ class MLPPPO(PPO):
                     f"Mean Train Return": stats.mean_train_rew,
                     f"Learning Rate": self.learning_rate,
                     f"Clip Fraction": stats.clip_fraction,
+                    f"Bound Loss": stats.mean_bound_loss,
                     f"Explained Variance": stats.explained_variance,
                 }
                 if self.aux_flag:
@@ -552,7 +587,7 @@ class MLPPPO(PPO):
                 if mean_eval_return is not None:
                     log_data[f"Mean Eval Return"] = mean_eval_return
                     log_data[f"Mean Eval Length"] = mean_eval_length
-                    log_data[f"Eval Success Rate"] = mean_eval_success_rate
+                    log_data[self.eval_score_name] = mean_eval_success_rate
                     log_data.update(self.eval_curve_data(iteration, mean_eval_success_rate))
                 wandb.log(log_data)
 
@@ -594,6 +629,8 @@ class RecurrentPPO(MLPPPO):
                 eta2=cfg.head.auxiliary_head.eta2,
                 env=self.env.unwrapped, device=self.device
             )
+            # Envs that respawned after a goal on the last step (env.on_goal=respawn), see collect_rollout
+            self.loop_respawned = torch.zeros(self.buffer.num_envs, dtype=torch.bool, device=self.device)
             self.loop_closure_grad = cfg.head.auxiliary_head.get("loop_closure_grad", "full")
             if self.loop_closure_grad not in ("full", "backbone", "probe"):
                 raise ValueError(f"head.auxiliary_head.loop_closure_grad must be full, backbone or probe, "
@@ -677,9 +714,12 @@ class RecurrentPPO(MLPPPO):
 
                 # Auxiliary Loss: Reset trajectories here, then label the current position p_t
                 # (before env.step) so the label matches obs_t and the hidden state computed from it
+                # A respawn after a goal (env.on_goal=respawn, E8) teleports the agent, so it starts a new trajectory
+                # too: otherwise the jump would count a return to the old trial's places as a loop. The flag of the
+                # last step carries over to the next rollout. new_goal keeps the agent where it is, so its path goes on
                 loop_labels = None
                 if self.loop_labeler is not None:
-                    self.loop_labeler.reset_traj(episode_starts)
+                    self.loop_labeler.reset_traj(episode_starts | self.loop_respawned)
                     loop_labels = self.loop_labeler.step() # Check if reached an already seen position before
 
                 # Store incoming state to rollout buffer
@@ -691,6 +731,8 @@ class RecurrentPPO(MLPPPO):
                 zero_speed_steps += (action_clipped[:, 1] <= 0).sum().item()   # action = (turning, speed)
                 next_obs, reward, terminated, truncated, info = self.env.step(action_clipped)
                 done = terminated | truncated
+                if self.loop_labeler is not None and self.env.unwrapped.on_goal == "respawn":
+                    self.loop_respawned = info["goal_event"] & ~done                       # (E,)
 
                 # Bootstrap time-limit cutoffs only: reaching the goal on the last step is a true terminal
                 bootstrap_val = self.agent.get_value(next_obs, lstm_state, torch.zeros_like(done))
@@ -774,6 +816,7 @@ class RecurrentPPO(MLPPPO):
         mean_loop_closure_loss = 0
         mean_train_rew = 0
         mean_clip_fraction = 0
+        mean_bound_loss = 0
         mean_grad_norm = 0
         grad_clip_fraction = 0
         grad_norms = {}
@@ -781,6 +824,10 @@ class RecurrentPPO(MLPPPO):
 
         flat_ret = rollout_batch.ret.reshape(-1)
         flat_val = rollout_batch.val.reshape(-1)
+        # algorithm.value_norm: the critic is fit to normalised returns, with stats that include this rollout
+        value_norm = getattr(self.agent, "value_norm", None)
+        if value_norm is not None:
+            value_norm.update(flat_ret)
         var_returns = flat_ret.var()
         explained_variance = (1 - (flat_ret - flat_val).var() / (var_returns + 1e-8)).item()
         # Share of steps labelled as loop closures: an agent that stops moving drives it to 0
@@ -830,9 +877,18 @@ class RecurrentPPO(MLPPPO):
                     break
 
             surrogate_loss = self.compute_surrogate_loss(logp_batch, old_logp_batch, adv_batch)
-            value_loss = self.compute_value_loss(val_batch, old_val_batch, ret_batch)
+            if value_norm is not None:
+                # val_batch is the raw (normalised) critic output; the stored values and returns are in return units
+                value_loss = self.compute_value_loss(val_batch, value_norm.normalize(old_val_batch),
+                                                     value_norm.normalize(ret_batch))
+            else:
+                value_loss = self.compute_value_loss(val_batch, old_val_batch, ret_batch)
             entropy_loss = self.compute_entropy_loss(entropy_batch)
             task_loss = surrogate_loss + self.val_coeff * value_loss + self.entropy_coeff * entropy_loss
+            if self.bound_loss_coeff:
+                bound_loss = self.compute_bound_loss(mu_batch)
+                task_loss = task_loss + self.bound_loss_coeff * bound_loss
+                mean_bound_loss += bound_loss.item()
 
             aux_loss = torch.tensor(0.0, device=self.device)
             depth_loss = torch.tensor(0.0, device=self.device)
@@ -885,6 +941,7 @@ class RecurrentPPO(MLPPPO):
         mean_loop_closure_loss /= num_updates
         mean_train_rew /= num_updates
         mean_clip_fraction /= num_updates
+        mean_bound_loss /= num_updates
         mean_grad_norm /= num_updates
         grad_clip_fraction /= num_updates
 
@@ -902,6 +959,7 @@ class RecurrentPPO(MLPPPO):
             loop_positive_rate=loop_positive_rate,
             mean_train_rew=mean_train_rew,
             clip_fraction=mean_clip_fraction,
+            mean_bound_loss=mean_bound_loss,
             explained_variance=explained_variance,
             max_kl=max_kl,
             kl_break=kl_break,
@@ -916,7 +974,7 @@ class RecurrentPPO(MLPPPO):
         num_envs = self.eval_env.num_envs
         returns = torch.zeros(num_envs, device=self.device)
         lengths = torch.zeros(num_envs, device=self.device)
-        success = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
+        goals   = torch.zeros(num_envs, device=self.device)
         active  = torch.ones(num_envs, dtype=torch.bool, device=self.device)
 
         lstm_state = (
@@ -936,11 +994,12 @@ class RecurrentPPO(MLPPPO):
 
                 returns += reward * active
                 lengths += active
-                success |= info["success"] & active  # terminated also covers failures (wrong goal region)
+                # Success rate, or goals per episode with env.on_goal respawn / new_goal (see MLPPPO.evaluate_policy)
+                goals   += (info["success"] & active).float()
                 active &= ~done
 
         self.agent.train()
-        return returns.mean().item(), lengths.float().mean().item(), success.float().mean().item()
+        return returns.mean().item(), lengths.float().mean().item(), goals.mean().item()
 
     def train(self, run_dir = None):
 
@@ -1018,6 +1077,7 @@ class RecurrentPPO(MLPPPO):
                     f"Mean Train Return": stats.mean_train_rew,
                     f"Learning Rate": self.learning_rate,
                     f"Clip Fraction": stats.clip_fraction,
+                    f"Bound Loss": stats.mean_bound_loss,
                     f"Explained Variance": stats.explained_variance,
                     f"Mean Grad Norm": stats.mean_grad_norm,
                     f"Grad Clip Fraction": stats.grad_clip_fraction,
@@ -1035,7 +1095,7 @@ class RecurrentPPO(MLPPPO):
                 if mean_eval_return is not None:
                     log_data[f"Mean Eval Return"] = mean_eval_return
                     log_data[f"Mean Eval Length"] = mean_eval_length
-                    log_data[f"Eval Success Rate"] = eval_success_rate
+                    log_data[self.eval_score_name] = eval_success_rate
                     log_data.update(self.eval_curve_data(iteration, eval_success_rate))
                 wandb.log(log_data)
 

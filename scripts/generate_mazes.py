@@ -33,6 +33,13 @@ loops means dead ends and a single route, which is what the goal vector's homing
 
 Each tier needs its own --name: transfer results are stored per room stem, and the "test_*" glob of the sweeps must
 not pick the larger tiers up.
+
+Hard training tier (E8, Nov 23): on the 6 x 4 training mazes a memoryless MLP already reaches 19-25 goals per
+2048-step episode with its first goal as fast as the later ones, so memory has nothing to save. E8 trains on 16
+layouts of the loop-free tier instead. --train-name keeps them off the default train_* files and off the
+"perfect15x6_*" target glob; the held-out perfect15x6_* layouts come from seeds 1000.., these from 0..15:
+
+    python scripts/generate_mazes.py --cells 15x6 --loops 0 --cell 80 --train 16 --test 0 --train-name hard15x6
 """
 import argparse
 import json
@@ -128,6 +135,7 @@ if __name__ == "__main__":
     parser.add_argument("--loops", type=float, default=LOOP_FRACTION, help="share of inner walls removed after carving")
     parser.add_argument("--cell", type=float, default=CELL, help="cell side = corridor width")
     parser.add_argument("--name", default="test", help="file prefix of the held-out layouts")
+    parser.add_argument("--train-name", default="train", help="file prefix of the training layouts")
     args = parser.parse_args()
     cells_x, cells_y = map(int, args.cells.split("x"))
     shape = dict(cells_x=cells_x, cells_y=cells_y, loops=args.loops, cell=args.cell)
@@ -138,7 +146,7 @@ if __name__ == "__main__":
     for i in range(args.train):
         room = maze(i, **shape)
         seen.add(signature(room))
-        with open(out / f"train_{i:02d}.json", "w") as f:
+        with open(out / f"{args.train_name}_{i:02d}.json", "w") as f:
             json.dump(room, f, indent=2)
 
     seed, written = TEST_SEED_OFFSET, 0
@@ -150,5 +158,5 @@ if __name__ == "__main__":
         with open(out / f"{args.name}_{written:02d}.json", "w") as f:
             json.dump(room, f, indent=2)
         written += 1
-    print(f"[generate_mazes] {args.train} train + {args.test} {args.name} layouts ({args.cells} cells of {args.cell:.0f}, "
+    print(f"[generate_mazes] {args.train} {args.train_name} + {args.test} {args.name} layouts ({args.cells} cells of {args.cell:.0f}, "
           f"loops {args.loops}) in {out}")

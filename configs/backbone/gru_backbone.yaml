@@ -5,3 +5,18 @@ backbone_hidden_sizes: [64, 64]
 lstm_backbone_feature_dim: 64
 lstm_num_layers: 2
 bptt_window_size: 16
+
+# Reactive path around the recurrent cell: the policy and value heads get [recurrent output, observation embedding]
+# instead of the recurrent output alone, as Ni et al. 2022's recurrent baselines feed the current observation to their
+# MLPs. The loop-closure aux head still reads only the recurrent part. In E8 the LSTM's only route from observation to
+# action ran through a saturated cell (reports/E8 LSTM training failure.md)
+obs_skip: false
+
+# Layer normalisation: none or input (LayerNorm on the embedding before the GRU); there is no layer-normalised GRU cell
+layer_norm: none
+
+# Separate actor and critic networks: the value head reads its own encoder + recurrent backbone (same config as the
+# actor's) instead of sharing the actor's. Ni et al. 2022's recurrent baselines train them apart because a shared
+# recurrent encoder destabilised training (the policy and value losses have very different gradient scales). The
+# recurrent state carries both, so it is twice as wide (RecurrentAgent.state_size)
+separate_critic: false

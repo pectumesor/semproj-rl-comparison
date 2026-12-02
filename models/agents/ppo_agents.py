@@ -66,12 +66,16 @@ class RecurrentPPOAgent(RecurrentAgent):
     def __init__(self, obs_embed_model,
                   backbone_model, actor, critic,
                   action_low, action_high,
-                  depth_head=None, loop_closure_head=None, masked_channels=()):
+                  depth_head=None, loop_closure_head=None, masked_channels=(), obs_skip=False,
+                  critic_embed_model=None, critic_backbone_model=None, value_norm=None):
 
-        # Auxiliary heads are None when cfg.head.auxiliary_head.enabled is false
+        # Auxiliary heads are None when cfg.head.auxiliary_head.enabled is false; the critic's own encoder and
+        # backbone are None unless backbone.separate_critic, value_norm unless algorithm.value_norm
         super().__init__(depth_head=depth_head, loop_closure_head=loop_closure_head,
                          obs_embed_model=obs_embed_model, backbone_model=backbone_model,
-                         actor=actor, critic=critic, masked_channels=masked_channels)
+                         actor=actor, critic=critic, masked_channels=masked_channels, obs_skip=obs_skip,
+                         critic_embed_model=critic_embed_model, critic_backbone_model=critic_backbone_model,
+                         value_norm=value_norm)
 
         self.register_buffer("action_low",  torch.as_tensor(action_low,  dtype=torch.float32), persistent=False)
         self.register_buffer("action_high", torch.as_tensor(action_high, dtype=torch.float32), persistent=False)

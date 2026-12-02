@@ -46,9 +46,13 @@ import wandb
 # Splitting on these keys, not on "_", keeps values like room_local and frame_stack intact
 STORAGE_KEYS = ["encoder", "backbone", "frame_stack", "grid_cell", "auxiliary_head", "bptt", "colour", "goal",
                 "ginfo", "pinfo", "ggrid", "fov", "act", "cpen", "gamma", "ep", "mask", "width", "lr", "aux",
-                "depth", "layers", "jshape", "cue", "ph", "modact", "mb", "bs"]
+                "depth", "layers", "jshape", "cue", "ph", "modact", "range", "og", "obj", "denc", "mb", "bs", "fx"]
 # Short keys of names that would pass 255 bytes otherwise (train.run_names), parsed back to the full ones
-STORAGE_ALIASES = {"gc": "grid_cell", "ah": "auxiliary_head"}
+STORAGE_ALIASES = {"gc": "grid_cell", "ah": "auxiliary_head", "fs": "frame_stack"}
+# Short values of names that would pass 255 bytes otherwise, parsed back to the full ones
+STORAGE_VALUE_ALIASES = {"act": {"cont": "continuous"}, "og": {"nobj": "next_object"}}
+# Switches written as a bare _key (no value): the goal event slot (E8) and the target slot (E9)
+STORAGE_FLAGS = ("gev", "tgt")
 _KEY_SPLIT = re.compile(r"_(?=(?:" + "|".join(STORAGE_KEYS + list(STORAGE_ALIASES)) + r"):)")
 
 # Theme of a config = the fields it changes; a field set maps to the first theme that contains it.
@@ -66,7 +70,14 @@ THEME_FIELDS = [
 def parse_storage_name(name: str):
     """'encoder:mlp_backbone:lstm_..._lr:0.0003' -> {'encoder': 'mlp', 'backbone': 'lstm', ..., 'lr': '0.0003'}"""
     fields = (field.split(":", 1) for field in _KEY_SPLIT.split(name))
-    return {STORAGE_ALIASES.get(key, key): value for key, value in fields}
+    fields = {STORAGE_ALIASES.get(key, key): value for key, value in fields}
+    # A bare switch sticks to the value before it (..._og:respawn_gev): split it off as key: "True"
+    for key, value in list(fields.items()):
+        while any(value.endswith(f"_{flag}") for flag in STORAGE_FLAGS):
+            value, flag = value.rsplit("_", 1)
+            fields[flag] = "True"
+        fields[key] = value
+    return {key: STORAGE_VALUE_ALIASES.get(key, {}).get(value, value) for key, value in fields.items()}
 
 def theme_of(changed: set):
     if not changed:

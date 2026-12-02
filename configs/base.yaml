@@ -18,6 +18,12 @@ seed: 0
 # first linear layer without a nonlinearity and the two act as one linear map. True adds a ReLU after them
 module_output_activation: false
 
+# Weight initialisation of the PPO agents. default: PyTorch's (uniform, about 1/sqrt(fan_in)), which shrinks the
+# features layer by layer. orthogonal: SB3 / CleanRL's (Huang et al. 2022): orthogonal weights, zero biases, gain
+# sqrt(2) on hidden layers, 0.01 on the policy output, 1 on the value output and the recurrent weights. In E8 the
+# LSTM collapsed to a constant action by iteration 100 with the default init (reports/E8 LSTM training failure.md)
+weight_init: default
+
 # Checkpoints and per-seed metric arrays go to
 # <storage>/{models,eval_metrics}/<timestamp>/<room>/<architecture>/seed_<s>
 storage: ${hydra:runtime.cwd}/logs

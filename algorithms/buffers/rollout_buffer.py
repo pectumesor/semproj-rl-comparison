@@ -101,13 +101,18 @@ class RolloutBuffer:
         self.ptr = 0
         return batch
 
+def recurrent_state_size(cfg) -> int:
+    """Last dim of the stored recurrent state: the actor's, plus the critic's own with backbone.separate_critic
+    (RecurrentAgent.state_size)"""
+    return cfg.backbone.lstm_backbone_feature_dim * (2 if cfg.backbone.get("separate_critic", False) else 1)
+
 class RecurrentRolloutBuffer(RolloutBuffer):
 
     def __init__(self, ray_dim, proprio_dim, device, cfg):
         super().__init__(ray_dim, proprio_dim, device, cfg)
 
         hidden_state_shape = (self.num_steps, cfg.backbone.lstm_num_layers, 
-                              self.num_envs, cfg.backbone.lstm_backbone_feature_dim)
+                              self.num_envs, recurrent_state_size(cfg))
 
         self.hidden_states_buf  = torch.zeros(hidden_state_shape, dtype=torch.float, device=self.device)
         self.cell_states_buf    = torch.zeros(hidden_state_shape, dtype=torch.float, device=self.device)
@@ -180,7 +185,7 @@ class FrameStackRecurrentRolloutBuffer(RecurrentRolloutBuffer):
         FrameStackRolloutBuffer.__init__(self, ray_dim, proprio_dim, stack_size, device, cfg)
 
         hidden_state_shape = (self.num_steps, cfg.backbone.lstm_num_layers,
-                              self.num_envs, cfg.backbone.lstm_backbone_feature_dim)
+                              self.num_envs, recurrent_state_size(cfg))
 
         self.hidden_states_buf  = torch.zeros(hidden_state_shape, dtype=torch.float, device=self.device)
         self.cell_states_buf    = torch.zeros(hidden_state_shape, dtype=torch.float, device=self.device)

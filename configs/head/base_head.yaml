@@ -5,3 +5,18 @@ defaults:
 name: base-head
 policy_hidden_sizes: [64, 64]
 value_hidden_sizes: [64, 64]
+
+# How the continuous (env.action_type: continuous) policy respects env.action_low / action_high. Ignored for discrete.
+#   clip       Gaussian with an unbounded mean, the env clamps the sample (CleanRL / SB3 / rsl_rl default; the
+#              behaviour of every run before Nov 25 2026). Once the mean passes a bound, most samples clamp to the
+#              same action and PPO sees no difference between them: the E8 pilot's flat runs sat at speed <= 0 and
+#              |turn| = 1 with a growing std
+#   bound_loss clip plus bound_loss_coeff * mean squared excess of the mean beyond the bounds (rl_games' bounds loss)
+#   tanh       tanh-squashed Gaussian mapped onto the bounds (TanhGaussianPolicyHead)
+#   beta       Beta policy mapped onto the bounds (BetaPolicyHead; Chou et al. 2017, Hsu et al. 2020)
+#   capg       clip, scored with the Clipped Action Policy Gradient log-probability (Fujita & Maeda 2018): a clamped
+#              sample gets the tail mass beyond its bound (ClippedActionGaussianPolicyHead)
+action_bound: clip
+# Weight of the bound loss. It is the only mean gradient left once the samples clamp to one action, so it
+# needs no tuning against the surrogate's scale beyond being clearly nonzero
+bound_loss_coeff: 0.01

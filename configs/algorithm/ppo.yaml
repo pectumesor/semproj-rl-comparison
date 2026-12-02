@@ -19,6 +19,9 @@ task_coeff: 1.0
 # Fix the std, rerun, then expect target_kl to settle around 0.02-0.03.
 target_kl: 0.04
 max_grad_norm: 0.5
+# Value normalisation (recurrent agents): the critic predicts returns normalised by their running mean / std
+# (models.network_utils.ValueNormalizer; Andrychowicz et al. 2021). Off reproduces every earlier run
+value_norm: false
 
 lr: 3e-4
 # Linearly decay the LR from `lr` to 0 over `n_iterations`. Standard PPO practice:

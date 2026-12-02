@@ -115,9 +115,9 @@ PLAN = ROOT_DIR / "reports" / "Final paper and experiment plan.md"
 TRANSFER_STEPS = 4096   # the transfer budget of E6 (scripts/transfer_eval.py)
 
 # Keys of the storage-name fields (train.run_names / variant_name), to split a folder name into its settings
-NAME_KEYS = ["encoder", "backbone", "frame_stack", "grid_cell", "gc", "auxiliary_head", "ah", "bptt", "colour", "goal",
+NAME_KEYS = ["encoder", "backbone", "frame_stack", "fs", "grid_cell", "gc", "auxiliary_head", "ah", "bptt", "colour", "goal",
              "ginfo", "pinfo", "ggrid", "fov", "act", "cpen", "gamma", "ep", "mask", "width", "lr", "aux", "depth",
-             "layers", "jshape", "cue", "ph", "modact", "range", "denc", "mb", "bs"]
+             "layers", "jshape", "cue", "ph", "modact", "range", "og", "obj", "denc", "mb", "bs", "fx"]
 SPLIT = re.compile(r"_(?=(?:" + "|".join(NAME_KEYS) + r"):)")
 SOLVED = 0.9                    # diagnostics success that counts a twin-room seed as solved (plan, E2)
 # Categorical line colours in this fixed order (dataviz reference palette, light surface): every adjacent pair passes
@@ -128,11 +128,21 @@ SURFACE, INK, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e6e3"
 
 
 def parse_name(name: str) -> dict:
-    """Storage name -> {key: value}, with the short keys of over-long names (gc, ah) under their long names."""
+    """Storage name -> {key: value}, with the short keys and values of over-long names under their long ones."""
     fields = dict(token.split(":", 1) for token in SPLIT.split(name) if ":" in token)
-    for short, long in (("gc", "grid_cell"), ("ah", "auxiliary_head")):
+    for short, long in (("gc", "grid_cell"), ("ah", "auxiliary_head"), ("fs", "frame_stack")):
         if short in fields:
             fields[long] = fields.pop(short)
+    # A bare switch (goal event slot, target slot) sticks to the value before it: split it off as key: "True"
+    for key, value in list(fields.items()):
+        while value.endswith("_gev") or value.endswith("_tgt"):
+            value, flag = value.rsplit("_", 1)
+            fields[flag] = "True"
+        fields[key] = value
+    # Short values of over-long names (train.run_names)
+    for key, short, long in (("act", "cont", "continuous"), ("og", "nobj", "next_object")):
+        if fields.get(key) == short:
+            fields[key] = long
     return fields
 
 def arch_label(fields: dict) -> str:

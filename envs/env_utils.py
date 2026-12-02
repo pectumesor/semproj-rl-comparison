@@ -269,13 +269,16 @@ DISCRETE_ACTION_TABLES = {
 
 GOAL_INFO_DIM = 5   # (distance, cos bearing, sin bearing, seen flag, age)
 CUE_INFO_DIM = 4    # one-hot of the cued room, up to 4 rooms (DEFAULT_CUE_COLOURS)
+GOAL_EVENT_DIM = 1  # 1 in the observation that starts a new trial (env.on_goal respawn / new_goal)
 
 def information_dims(cfg):
     """
-    Sizes of the information slots appended to the proprio vector: (goal, position, goal grid, cue).
-    With env.reserve_info_slots every slot but the cue's is allocated (zeros when unused), so conditions
-    that differ only in what the agent is told share the same input size. The cue slot has its own switch
-    (cue_info=reserved), so the input size of the runs before it didn't change.
+    Sizes of the information slots appended to the proprio vector: (goal, position, goal grid, cue, goal event,
+    target).
+    With env.reserve_info_slots every slot but the cue's and the goal event's is allocated (zeros when unused), so
+    conditions that differ only in what the agent is told share the same input size. The cue and goal event slots
+    have their own switches (cue_info=reserved, goal_event_slot), so the input size of the runs before them didn't
+    change. So has the target slot (target_slot, E9), a one-hot of the current target among env.objects.count.
     """
     info = cfg.env.information
     grid_dim = info.grid.modules * info.grid.phases
@@ -292,8 +295,10 @@ def information_dims(cfg):
         position_dim = grid_dim
     goal_grid_dim = grid_dim if (reserve or info.goal_grid) else 0
     cue_dim = CUE_INFO_DIM if info.get("cue_info", "none") != "none" else 0
+    goal_event_dim = GOAL_EVENT_DIM if info.get("goal_event_slot", False) else 0
+    target_dim = int(cfg.env.get("objects", {}).get("count", 0)) if info.get("target_slot", False) else 0
 
-    return goal_dim, position_dim, goal_grid_dim, cue_dim
+    return goal_dim, position_dim, goal_grid_dim, cue_dim, goal_event_dim, target_dim
 
 def compute_proprio_dim(cfg):
     """Base proprio (last speed, last turning, ...) plus the information slots."""

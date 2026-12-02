@@ -19,5 +19,9 @@ loop_closure_grad: full
 # Loop closure thresholds, in world units (rooms are ~100 units per cell, agent moves <= max_speed=13 per step).
 # eta1: max distance for two positions to count as the same place
 # eta2: min distance an intermediate position must reach, to rule out trivial loop closures on consecutive steps
+# Mirowski et al. 2017 (Supp. B.2) use 1 and 2 maze squares. 20 / 40 (every E4 run) is ~1/5 of that, and 40 is 3
+# steps at full speed, so an agent dithering near its start keeps closing "loops": 54-77% of the labels were positive
+# in the first iterations of e4_lc_routing (W&B, Nov 29). E8 overrides them with one and two corridor widths of
+# medium_maze (80 / 160). The storage name's aux value gains -e<eta1>-<eta2> whenever they aren't 20 / 40
 eta1: 20.0
 eta2: 40.0

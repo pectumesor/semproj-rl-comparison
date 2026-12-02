@@ -42,6 +42,9 @@ def transfer_cfg(cfg: DictConfig, target_room: str, sensor_range: float, max_ste
         target.env.room_set = None
         target.env.range_type = "fixed"
         target.env.max_range = float(sensor_range)
+        # One goal per episode, so CR and SPL mean the same as for single-goal runs (E8 trains with several; its
+        # goal event slot stays allocated, at 0)
+        target.env.on_goal = "end"
         if max_steps is not None:
             target.algorithm.max_steps = int(max_steps)
     return target

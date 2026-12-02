@@ -1,27 +1,54 @@
 # Final paper idea and experiment plan
 
-*Status: 2026-10-29. This plan supersedes the experiment list in [Workshop paper experiments RL navigation.md](Workshop%20paper%20experiments%20RL%20navigation.md). It keeps that report's code fixes, staged protocol and venue analysis, and adds the twin-room design, the supervisor's goal-ray idea and the hand-crafted grid code.*
+*Status: 2026-10-29; framing (§1, §2, §4 eCAADe and related work, §6, §8) revised Nov 29 after the E1–E3T results and a related-work check. This plan supersedes the experiment list in [Workshop paper experiments RL navigation.md](Workshop%20paper%20experiments%20RL%20navigation.md). It keeps that report's code fixes, staged protocol and venue analysis, and adds the twin-room design, the supervisor's goal-ray idea and the hand-crafted grid code.*
 
 ## 1. The idea in one sentence
 
 **A navigation agent can get the information it needs in three ways: it can *perceive* it, *remember* it, or *be told* it. The design choices in the project title (observation space, architecture, auxiliary losses, action space, reward) are mostly choices about which of these routes the agent uses. So whether a choice helps depends on what the other routes already provide.**
 
-Working title: **"Perceive, Remember, or Be Told: How Design Choices Trade Off in RL Navigation Agents"**
+Working title: **"Perceive, Remember, or Be Told: When Do RL Wayfinding Agents Need Memory?"** (until Nov 29: "How Design Choices Trade Off in RL Navigation Agents")
 
-This turns the project from "which configuration wins" (a leaderboard, which reviewers dislike and the current results don't support) into a conditional, testable claim. It also explains the current result instead of hiding it: the memoryless MLP wins because, in today's rooms, it can *perceive* everything it needs (the global Perlin colour works as a place code, and the goal is fixed).
+This turns the project from "which configuration wins" (a leaderboard, which reviewers dislike and the results don't support) into a conditional, testable claim.
+
+**Reframed Nov 29, after E1–E3T and a related-work check.** The claim is narrowed to what the data supports and to what recent work leaves open.
+- **What the recent papers already cover:** which memory architecture is best on tasks built to need memory. POPGym, Memory Gym, MIKASA, RLBenchNet (Smirnov & Gu 2025), SRU (Yang et al. 2025) and Malegaonkar et al. 2026 all do it.
+- **What they never vary:** none varies what the agent is *told* against how much memory the task needs. None audits whether a navigation benchmark needs memory at all. None comes from the setting of evaluating buildings.
+- **So the paper does not rank memory models.** E2's ranking is a replication of theirs, kept as a sanity check.
+- **The paper makes three claims:**
+  1. **In standard floorplans memory doesn't help.** In E1 and E3 the LSTM never significantly beats the MLP (Holm, α = 0.01). The MLP's lead comes from fixed goals and faster learning, not from the colour place code first suspected (E1). This plan used to say the colour was the cause; E1 rejected that.
+  2. **Memory, being told and the agent's body substitute for each other on one dial.** In E3T at *L* = 64:
+     - the MLP is at chance once the cue repeats every 16 steps or less often;
+     - the 16-frame stack solves exactly while the last telling still fits in its 16 frames;
+     - the LSTM solves every telling interval;
+     - between tellings, the MLP and the frame stack can also hold the cue in their heading (pose probe), which is memory carried by the body. Discrete grid benchmarks can't show this.
+  3. **For using RL agents to evaluate buildings, the agent's design changes the verdict.** Arabsheibani et al. (IJGIS 2026) already use a memoryless PPO agent as a "competent wayfinder" proxy to rate route instructions, and name the missing memory as a limitation. Our results say when that matters: not in ordinary floorplans, but in layouts with repeated, look-alike spaces (the twin rooms).
 
 ## 2. The gaps it fills (framing for the introduction)
 
-1. **Design choices are studied in isolation, in incompatible setups.** Mirowski et al. 2017, Banino et al. 2018, Wijmans et al. 2023 and Habitat PointNav each change one factor in a different environment. Nobody compares them under one controlled egocentric setup. (This is the proposal's original novelty claim, which stays.)
-2. **"Memoryless wins" results are often confounded by information leaks.** Ni et al. 2023 show many "memory" benchmarks need little memory. We show the same thing happening by accident in a floorplan benchmark, and how to control it.
-3. **Memory demand is rarely a controllable dial in navigation.** We make it one: cue-to-decision distance *L* in visually identical twin rooms.
-4. **Goal and position information are usually given as a fixed modality.** We vary *how much* the agent is told (nothing / always / last seen / noisy) and in what format (vector, raw xy, Fourier features, hand-crafted grid code). This includes a cheap, training-free alternative to Banino's learned grid cells.
-5. **Application gap:** occupant and wayfinding simulators in architecture are mostly heuristic (cogARCH, SimArch). No controlled study tells a practitioner which RL agent design to use.
+1. **Design choices are studied in isolation, in incompatible setups.** Mirowski et al. 2017, Banino et al. 2018, Wijmans et al. 2023 and Habitat PointNav each change one factor in a different environment. Nobody compares them under one controlled egocentric setup.
+   - Since Nov 29 this is background, not a headline. Memory benchmarks already compare architectures under controlled conditions, outside navigation.
+2. **Memory benchmarks fix what the agent is given.** They vary the memory model and the task, never the information the agent is handed.
+   - We cross memory demand (cue-to-decision distance *L* in visually identical twin rooms) with how often the cue is told (every 1, 4, 16 or 64 steps, or never) and with what is told (goal, position).
+   - T-maze-style cue tasks themselves are not new (Ni et al. 2023's Passive T-Maze; the Endless T-Maze, arXiv 2601.15086). The crossing with telling is.
+   - The closest we found is MEMBOT (arXiv 2509.11225): memory policies under random observation dropout, in robot manipulation.
+3. **"Memoryless wins" results are often confounded by shortcuts.** Ni et al. 2023 show many "memory" benchmarks need little memory, and Malegaonkar et al. 2026 note that MiniGrid's 7×7 view makes the cue trivial to see.
+   - We audit a floorplan navigation benchmark the same way. Removing the suspected shortcut (world-coordinate wall colour) didn't change the result: the floorplans are reactive even without it.
+   - That is a negative result about the rooms, not about the agents.
+4. **Goal and position information are usually given as a fixed modality.** We vary *how much* the agent is told (nothing / always / last seen / noisy) and in what format (vector, raw xy, Fourier features, hand-crafted grid code).
+   - This includes a cheap, training-free alternative to Banino's learned grid cells.
+5. **Application gap: learned wayfinding agents as proxies for evaluating buildings.**
+   - **Existing occupant simulators are hand-written, not learned:** cogARCH, SimArch, signage agents (Dubey et al. 2019). cogARCH shows that the agent model changes how well building variants can be told apart.
+   - **RL in architecture mostly designs layouts:** SpaceLayoutGym, eCAADe 2025.
+   - **The one RL wayfinding proxy we found has none of these dimensions:** Arabsheibani et al. 2026 use a memoryless MLP on a symbolic decision-point graph, with no egocentric perception and no landmarks.
+   - **No controlled study tells a practitioner** which agent design choices change the proxy's verdict on a space.
 
 **Contributions as they'd appear in the paper:**
-- A controlled 2D ray-cast navigation testbed with independent dials for perception (colour, field of view), memory demand (*L*), goal information and position information. Released with configs.
-- Evidence that memory, goal information and position codes act as **substitutes**: each helps only when the others are missing. Identical rooms show sharp failure points at each architecture's memory horizon.
-- A staged, budget-aware ablation protocol (easy → hard rooms with explicit promotion rules) and a check of where cheap easy-room screening agrees with hard-room results.
+- **The testbed.** A controlled 2D ray-cast navigation testbed with independent dials for perception (colour, field of view), memory demand (*L*), goal information, position information and how often a cue is told. Released with configs.
+- **Main result:** memory, being told and the body act as **substitutes**. The telling interval at which each backbone fails is set by its memory: the MLP's heading, the frame stack's 16 frames, the LSTM's state. This comes from E3T, with E2 as the replication of the known memory ranking.
+- **Negative result:** standard floorplans don't test memory (E1, E3). A memoryless agent is an adequate proxy there, and not in repeated, look-alike layouts. This tells practitioners when a memoryless wayfinding proxy is enough.
+- **Secondary results:**
+  - **Loop closure:** it should train the LSTM only. Routing its gradient into the shared encoder makes agents stop moving (e4_lc_routing).
+  - **Staged ablation protocol:** a budget-aware protocol (easy → hard rooms with explicit promotion rules), with a check of where cheap easy-room screening agrees with hard-room results (E4).
 
 ## 3. Hypotheses (pre-register before running)
 
@@ -39,6 +66,12 @@ This turns the project from "which configuration wins" (a leaderboard, which rev
 | H10 | A grid code of the ray hit points' world coordinates adds information (the agent's position can be decoded from it), so it behaves like being told the position: no gain in the floorplans, no cue memory in the twin rooms, unless a memoryless agent learns to store the cue in its pose (proposed Nov 20) | E5 |
 | H11 | A policy trained on many procedural layouts transfers zero-shot to held-out layouts and to the hand-made rooms; one trained on a single layout transfers much less (supervisor, Nov 20) | E6 |
 | H12 | Being told the goal (goal vector, or grid codes of agent and goal) narrows the transfer gap, because a told policy needs no layout-specific search. Against it: the goal vector points through walls, so a policy that learned to follow it in one layout can get stuck behind walls in another (supervisor, Nov 20) | E6 |
+| H13 | With several goals per episode and the goal fixed, an agent respawned after each find reaches later goals faster than the first (latency ratio > 1) only if it has memory, and only if it can work out where it is: the LSTM's gain is large when told its position and small when told nothing. Wiping its state at each find removes the gain. Position information here complements memory instead of replacing it (proposed Nov 23) | E8 |
+| H14 | Dropped Nov 24 with the varying layouts: E8 now trains in one fixed maze. (Was: with a new goal after each find, the LSTM told the goal vector gets faster with goal index because it can route around the walls the vector points through; the MLP doesn't. Proposed Nov 23) | — |
+| H15 | Arm B, the control: in one fixed maze told the goal vector, the MLP matches the LSTM on later goals (R ≈ 1 for both, no wiped-memory gain), because the map fits in the weights (proposed Nov 23, made arm B's hypothesis Nov 24) | E8 |
+| H16 | Several objects fetched in turn, told only the target's colour: the LSTM reaches targets it has already seen faster than unseen ones (median latency ratio unseen / seen > 1.2), the MLP's ratio stays near 1, and wiping the LSTM's state at each pickup removes the gap (proposed Nov 30) | E9 |
+| H17 | Told the target's bearing and distance as well (a sign), the seen / unseen gap closes for both backbones and the MLP catches up with the LSTM: being told substitutes for memory (proposed Nov 30) | E9 |
+| H18 | Exploratory: the LSTM's state encodes where the seen objects are, not only that they were seen; a linear probe decodes their positions better than from an untrained LSTM (SRU's when vs where, Yang et al. 2025; proposed Nov 30) | E9 |
 
 Negative outcomes are publishable too (ICBINB-style workshops reward them), as long as each test is clean.
 
@@ -51,7 +84,7 @@ Negative outcomes are publishable too (ICBINB-style workshops reward them), as l
   - success rate;
   - **SPL** = success × shortest / max(actual, shortest) (Anderson et al. 2018), replacing normalised path length;
   - **nDTW** = exp(−DTW / (|R| · d_th)) (Ilharco et al. 2019, "General Evaluation for Instruction Conditioned Navigation"), with d_th the success radius and |R| the number of reference points. It is a published normalisation and needs no random-walk baseline.
-  - DTW, nDTW and NPL score every goal-reaching episode of the same CR runs as SPL (one mean per run). Until Nov 22 they scored the first 10 of 256 parallel episodes to reach the goal, so the quickest and straightest ones, which biased them towards the shortest path. Sweeps scored before then are rescored from best.pt (`scripts/revisit_eval.sh`; done or queued for E1, E4 Stage 3 and e4_lc_routing). Their earlier DTW, nDTW and NPL values are not comparable with the new ones.
+  - DTW, nDTW and NPL score every goal-reaching episode of the same CR runs as SPL (one mean per run). Until Nov 22 they scored the first 10 of 256 parallel episodes to reach the goal, so the quickest and straightest ones, which biased them towards the shortest path. Sweeps scored before then were rescored from best.pt (`scripts/revisit_eval.sh`, Nov 22–23): E1, E2 (incl. K4 and LSTM layers), E3, E3T, E4 Stage 2, Stage 3, e4_lc_routing, E5, E6 and E7. That is all 1,040 checkpoints, none failed. E4 Stage 1 and hard_rooms_v2 can't be rescored: their model folders on scratch are empty. Their DTW, nDTW and NPL values, like all values from before Nov 22, are not comparable with the new ones.
 - **Evaluation scheme:** keep your supervisor's 10 eval runs × 10 episodes per seed, and report per-seed means and standard errors as asked. In the paper, state that the **statistical unit is the training seed**, not the eval repeat.
 - **Aggregation:** IQM with stratified-bootstrap 95% CIs, performance profiles and probability of improvement (rliable). Main-figure claims use Welch's t at α = 0.01 with Holm correction.
 - **Recurrent backbone rule (pre-register it):** LSTM is the default recurrent backbone everywhere. GRU always runs in E2, the one task where memory is guaranteed to matter, as a head-to-head check. Elsewhere, GRU runs on a room or condition **only if** LSTM's IQM is below MLP's there, or below the leader in E3, with non-overlapping CIs. Every triggered case is reported, whatever the outcome, as a robustness check. Never report "recurrent = best of LSTM and GRU", because that gives recurrence a second chance only where it lost.
@@ -127,7 +160,7 @@ Without these, later results aren't valid (details and line references in the ea
 | Seeds | 5 (seeds 100–104) |
 
 Use a reduced design: global+fixed, off+fixed, off+random = 3 conditions × 2 backbones × 4 rooms × 5 seeds = 120 runs. If the budget is tight, drop medium_maze (90).
-**Output:** Figure 2 (left), "the MLP win comes from the place code". It also sets the base colour mode for everything after.
+**Output:** Figure 2 (left). It was planned as "the MLP win comes from the place code"; the result (below) is "the MLP win doesn't depend on it", which is how Fig. 2 reads since Nov 29. It also sets the base colour mode for everything after.
 
 **E1 result (120/120 runs, Nov 10, seeds 100–104; success AUC IQM [95% CI]).** The place-code explanation doesn't hold: switching the colour off doesn't hurt the MLP anywhere, and the MLP stays ahead of the LSTM in every condition. The aliasing score is near 0 in every room and colour mode (≤ 0.005) and spans too little to explain anything, so E1a can't support H7. No LSTM − MLP difference survives Holm at α = 0.01; the closest is medium_maze with colour on and a fixed goal (Holm p 0.046).
 
@@ -534,24 +567,24 @@ Stage 2 base: **CNN encoder, FOV 180°, continuous, collision penalty 0.01, widt
 - `backbone`: head + LSTM, the same LSTM gradient as `full` but none on the encoder.
 - `probe`: head only, on the detached LSTM output.
 
-The actor and critic never get a loop closure gradient: they are sibling heads on the LSTM output. Results, as padded AUC IQM [95% bootstrap CI] over 5 seeds:
+The actor and critic never get a loop closure gradient: they are sibling heads on the LSTM output. Results, as IQM [95% stratified bootstrap CI] over 5 seeds (`evaluate_metrics.py`'s `iqm_stats`). AUC is budget-padded; SPL and `rev` come from the best.pt metric runs (rescored Nov 22–23):
 
-| Arm | IQM [95% CI] | Notes |
-|---|---|---|
-| no aux | 0.70 [0.43, 0.89] | 3 finished seeds 0.78–0.90; seeds 100/101 slow, 0.45 / 0.42 |
-| full, coefficient 1.0 | 0.00 [0.00, 0.01] | 5/5 stopped moving: zero-speed fraction 0.89–1.00, eval success 0 by iteration ~300 |
-| full, coefficient 0.1 | 0.77 [0.43, 0.81] | |
-| backbone, coefficient 1.0 | 0.83 [0.74, 0.87] | 5/5 solve |
-| backbone, coefficient 0.1 | 0.85 [0.68, 0.91] | |
-| probe | 0.85 [0.79, 0.89] | |
+| Arm | AUC | SPL | rev | Notes |
+|---|---|---|---|---|
+| no aux | 0.70 [0.46, 0.89] | 0.46 [0.44, 0.49] | 0.034 [0.024, 0.058] | seeds 102–104 0.78–0.90; seeds 100/101 slow, 0.45 / 0.46 |
+| full, coefficient 1.0 | 0.02 [0.00, 0.30] | 0.07 [0.00, 0.46] | 0.008 [0.000, 0.023] | 4/5 fail: AUC 0, 0, 0.04, 0.03, best.pt CR 0–12%. Seed 100 learned late (success 1.0 by eval 134, AUC 0.44) |
+| full, coefficient 0.1 | 0.77 [0.44, 0.81] | 0.52 [0.46, 0.59] | 0.023 [0.003, 0.058] | seed 101 0.28 |
+| backbone, coefficient 1.0 | 0.83 [0.75, 0.87] | 0.51 [0.44, 0.56] | 0.042 [0.008, 0.091] | 5/5 solve |
+| backbone, coefficient 0.1 | 0.85 [0.68, 0.91] | 0.50 [0.48, 0.55] | 0.005 [0.003, 0.015] | |
+| probe | 0.85 [0.79, 0.89] | 0.48 [0.41, 0.52] | 0.022 [0.005, 0.048] | |
 
 What the runs show:
-- **The encoder path causes the collapse.** At coefficient 1.0, blocking only the encoder path removes it in all 5 seeds, while the LSTM still gets the same aux gradient. So it is the aux loss reshaping the shared CNN features, not aux dominance inside the LSTM. This was the open question of the report.
-- **Loop closure doesn't help.** No aux arm beats no aux; every CI overlaps it.
-- **The cross-check holds.** Full routing at 0.1 gives 0.77 / 0.25 / 0.76 on seeds 100–102, against 0.77 / 0.28 / 0.76 in the collapse test. Full routing at 1.0 matches Stage 2's 9/10 stopped runs.
+- **The encoder path causes the collapse.** At coefficient 1.0, full routing fails in 4 of 5 seeds, and blocking only the encoder path removes the failure in all 5 seeds, while the LSTM still gets the same aux gradient. So it is the aux loss reshaping the shared CNN features, not aux dominance inside the LSTM. This was the open question of the report.
+- **Loop closure doesn't help.** No aux arm beats no aux; every CI overlaps it, on AUC, SPL and `rev`. The memory agents walk little of their path twice whatever the routing (`rev` IQM 0.005–0.042 against 0.034 without aux). Their NPL (3.2–4.2) is high because the agents wander before finding the goal, not because they loop. Full 1.0's low NPL (1.6) and high nDTW come from its few successes, most likely spawns close to the goal (not checked). DTW, nDTW and NPL only score goal-reaching episodes, so compare them at similar CR.
+- **The cross-check holds.** Full routing at 0.1 gives 0.77 / 0.28 / 0.76 on seeds 100–102, the same as the collapse test's 0.77 / 0.28 / 0.76. Full routing at 1.0 (4/5 failed) is in line with Stage 2's 9/10 stopped runs.
 
 Caveats:
-- **9 runs were killed.** A home `Disk quota exceeded` on Euler at 07:39 on Nov 21 killed every run still going: all 5 of full 1.0, no-aux seeds 100–101, and seed 101 of full 0.1 and backbone 0.1. The final `evaluate_metrics.py` failed the same way. All 9 rerun at the same storage and timestamp (`scripts/e4_lc_routing_rerun.sh`, launcher job 21857763, Nov 21), and the table gets replaced when they finish. Until then their AUC above is rebuilt from the W&B success curve, padded with the last value as in `log_eval_auc`. For the 21 finished runs the rebuild matches `Metrics/AUC` exactly. For the killed ones it is an estimate: the collapsed runs were at 0, the no-aux ones at 0.82–0.94 success after 150 of 200 evals.
+- **9 runs were killed.** A home `Disk quota exceeded` on Euler at 07:39 on Nov 21 killed every run still going: all 5 of full 1.0, no-aux seeds 100–101, and seed 101 of full 0.1 and backbone 0.1. The final `evaluate_metrics.py` failed the same way. All 9 were rerun from scratch at the same storage and timestamp (`scripts/e4_lc_routing_rerun.sh`, launcher job 21857763, Nov 21). The table uses the reruns' `auc.npy`. The estimate rebuilt earlier from the killed runs' W&B curves held, with every IQM within 0.02 of the estimate, except for full 1.0 seed 100. That run was at 0 success when it was killed, and in the rerun it learned late. The zero-speed fractions (0.89–1.00) were measured on the killed runs.
 - **The arms ran on two code versions.** Jobs that started after another session's E5/E6 sync to Euler on Nov 20 ran the newer code, which keeps defaults unchanged.
 - **Not pre-registered.** This is an exploratory ablation, reported as such.
 
@@ -718,8 +751,11 @@ Tables are in `<sweep>/goal_diagnostics_<timestamp>/` and in W&B (group `report_
 - **Even the healthy seeds lean on the vector where the detours are long.** In medium_maze, zeroing the slot raises seeds 100 / 102 from 67 / 74% to 88 / 88%. In the held-out mazes it changes them by 1–2 points. They learned to search, but the vector overrides the search once the goal is close in a straight line and far by path.
 - **Not explained yet: why some LSTM seeds stall.**
   - The likely candidate is the easy local optimum above, met early, when the entropy is still high enough to find it and the LSTM's learning rate (3e-4, against 1e-4 for the MLP) is high enough to lock it in. The learning rate is a confound of every MLP / LSTM comparison here.
-  - Check, if a slot is free: the one-maze LSTM told the goal vector at lr 1e-4, seeds 100–104 (5 runs, about 1–3 h each).
-  - If its seeds stop stalling, the paper's claim becomes "the goal vector makes recurrent training fragile at our learning rate", not "it costs transfer".
+  - **Check (Nov 23, `scripts/e6_goal_lr.sh`, launcher job 22028255, timestamp 20261123_175830, storage name `lr:0.0001`):** the one-maze LSTM told the goal vector at lr 1e-4, seeds 100–104, scored like the 3e-4 runs (timestamp 20261121_183614).
+    - No seed stalls any more: AUC 0.60 / 0.82 / 0.73 / 0.85 / 0.86 (mean 0.77), against 0.94 / 0.47 / 0.96 / 0.29 / 0.67 (0.67) at 3e-4. Held-out CR is 90–94% for every seed, against 47–100%.
+    - But none learns as well as the healthy 3e-4 seeds, and the transfer cost stays. Mean CR at 1e-4 / 3e-4 told / 3e-4 told nothing: held-out 91.2 / 82.4 / 99.0, medium_maze 51.4 / 45.4 / 78.0, hard_maze 50.8 / 46.6 / 54.6, loop-free tier 42.0 / 41.1 / 69.5. The MLP told the goal vector (also lr 1e-4): 94.8, 60.0, 60.6, 57.7.
+    - **Reading:** the lr explains the stalls (the seed-to-seed spread), not the cost. At an lr where it trains reliably, the LSTM told the goal vector still transfers 8 points worse on the held-out mazes and 27–28 points worse in medium_maze and on the loop-free tier (4 in hard_maze) than the LSTM told nothing. The claim stays "the goal vector costs transfer", with the stalls as a second, lr-dependent effect.
+    - Not matched yet: the LSTM told nothing ran at 3e-4 only. Its five seeds are all healthy (AUC 0.92–0.98), so a 1e-4 run would at best learn as well, not better, but the lr is still a confound of the LSTM numbers above. A 5-run `ginfo=none` check at 1e-4 would close it.
   - A one-seed smoke test on Nov 22 (zeroing raised one held-out maze from 62 to 100%) was not representative.
 
 **Harder held-out tier (Nov 23).** The 6 × 4 held-out mazes sit near ceiling, so they can't measure H11.
@@ -729,7 +765,24 @@ Tables are in `<sweep>/goal_diagnostics_<timestamp>/` and in W&B (group `report_
   - Removing the loops costs the goal-told agents about 27 points and the others almost nothing. Dead ends are where homing fails.
   - A 1024-step budget lowers everyone by up to about 20 points without changing the order, so the budget stays 4096.
 - **The tier:** 8 such mazes from fresh seeds (1000–1007, not the calibration layouts), `rooms/procgen/perfect15x6_*.json`.
-- **Scoring:** all E6 tier-2 and E3 checkpoints (`e6_transfer_eval.sh <sweep> <timestamp> <shards> '"rooms/procgen/perfect15x6_*.json"'`), jobs 22022393–22022429, summaries 22022406 / 22022430. Queued Nov 23.
+- **Scoring:** all E6 tier-2 and E3 checkpoints (`e6_transfer_eval.sh <sweep> <timestamp> <shards> '"rooms/procgen/perfect15x6_*.json"'`), jobs 22022393–22022429, summaries 22022406 / 22022430. Finished Nov 23.
+- **Results** (CR %, mean over the 8 mazes per seed, then mean ± s.e. over seeds 100–104, 4096 steps):
+
+  | Trained in | Backbone | Told nothing | Goal vector | Grid code of position |
+  |---|---|---|---|---|
+  | 16 mazes | MLP | 71.9 ± 8.9 | 52.2 ± 4.1 | 61.0 ± 6.6 |
+  | 16 mazes | LSTM | 75.5 ± 5.5 | 52.5 ± 5.2 | 72.4 ± 5.3 |
+  | one maze | MLP | 60.9 ± 3.9 | 57.7 ± 3.4 | |
+  | one maze | LSTM | 69.5 ± 9.1 | 41.1 ± 10.0 (lr 1e-4: 42.0 ± 3.9) | |
+  | C_maze (E3) | MLP | 49.0 ± 5.7 | 58.8 ± 4.1 | 43.3 ± 8.1 |
+  | C_maze (E3) | LSTM | 43.1 ± 7.7 | 20.7 ± 2.1 | 38.7 ± 3.1 |
+  | four_room (E3) | MLP | 32.0 ± 8.7 | 11.8 ± 0.4 | 21.1 ± 3.2 |
+  | four_room (E3) | LSTM | 36.2 ± 8.2 | 15.0 ± 0.7 | 23.8 ± 8.5 |
+
+  - **H11:** training on mazes matters more than how many. Told nothing, 16 mazes beat one maze by 11 points (MLP) and 6 (LSTM), each within about one combined s.e., while every maze-trained agent beats every C_maze- or four_room-trained one by 12–44 points.
+  - **H12 is rejected on this tier.** The goal vector costs 20–23 points with 16 training mazes (both backbones), 28 for the one-maze LSTM and 20–21 for the four_room agents, which fall to 12–15% (the homing failure at its plainest). The two exceptions are small: the one-maze MLP (−3) and the C_maze MLP (+10).
+  - **Memory:** told nothing, the LSTM is 4–9 points ahead of the MLP from the procedural mazes and four_room and 6 behind from C_maze, all inside the seed spread. Told the goal vector, the LSTM is the same as the MLP with 16 mazes and far behind from one maze or C_maze (−17, −38).
+  - The grid code of the position sits between told nothing and the goal vector. Of E3's other position codes, the noisy position from four_room stands out for the LSTM (64.1 ± 1.6, the best four_room-trained agent), which needs a look before it is read as anything.
 
 ### E7: Distance in the input and depth aux, on sighted agents — 30 runs (Nov 20; launched Nov 21, launcher job 21858510)
 
@@ -738,6 +791,109 @@ Tables are in `<sweep>/goal_diagnostics_<timestamp>/` and in W&B (group `report_
 **Design.** The walls carry a room-local Perlin texture (`colour_mode: room_local`, period 200, so no global place code). Without distances the agent still sees the texture, and its scale across the rays changes with distance. That is the setting of Mirowski et al. 2017, whose depth aux predicts depth from RGB. The conditions are sighted (distances in), masked (distances hidden), and masked + depth aux (coefficient 1.0, no loop closure). Each runs with an MLP or LSTM backbone on medium_maze at E4 Stage 2's aux-theme settings (MLP encoder, continuous, no collision penalty, random goals, γ 0.999, 4096 steps), seeds 100–104. `scripts/e7_distance_depth.sh`, launcher job 21685736. E4 Stage 2's colour-off masked runs (same settings and seeds) are the blind reference.
 
 **Reading.** Sighted − masked = what the distance channel adds when the agent can still see. Masked + depth − masked = the depth aux at a target the policy can't read, the clean replication of Mirowski's depth result in 2D. Not tested: a depth target outside the field of view (rear rays) for an agent that keeps its distances, which needs extra rays in the env.
+
+### E8: Several goals per episode ("remember", in one hard maze) — 40 runs (proposed and implemented Nov 23; moved to one fixed hard maze Nov 24, single-maze pilot running)
+
+The full spec is `reports/E8 multi-goal episodes spec.md`. It was written in a separate session with the user on Nov 23 and rewritten there on Nov 24. Per that session, the user presents at the end of January 2027, so E8 is planned for December and isn't bound by the Dec 10–16 figure freeze below. The workshop timeline itself is unchanged.
+
+**Why.** Every task so far ends the episode at the goal, so nothing seen before the goal helps after it. That caps what memory can be worth at one search. It fits what we found:
+- E3 and E6 have no memory gap: told nothing, MLP and LSTM reach 0.93–0.99 AUC and 96–99% held-out CR.
+- E2 shows memory only in a hand-built one-bit cue task.
+- E6's diagnostics show the goal vector teaching a homing shortcut.
+
+E8 keeps E6 tier 2's settings and changes three things.
+- Reaching the goal no longer ends the episode. The episode runs a fixed 4096 steps (8192 if the pilot finds fewer than 4 goals in 90% of episodes). This is the protocol of Mirowski et al. 2017 and Banino et al. 2018.
+- Since Nov 24 it trains in **one fixed maze, `rooms/procgen/hard15x6_00.json`**, the same layout in every episode of every run (`env.room_path` only, no `env.room_set`). It is loop-free, 15 × 6 cells with 80-unit corridors (1200 × 480, 112 walls), with dead ends and a single route between any two points (generator seed 0, the shape of the held-out `perfect15x6_*` tier). Start-goal paths are about 3× longer than in E6's `train_*` (mean 1133 vs 364 units, p90 2137 vs 629, over the 16 hard15x6 layouts).
+  - Why one maze: on E6's 6 × 4 braided mazes memory had nothing to do, and on 16 hard layouts redrawn every episode every run collapsed (pilots below). The user: "dont vary the environment on every episode then, that makes the problem too hard to solve" and "use one of the hard generated mazes. But once you pick one, keep it fixed".
+  - Why this one: it was the old arm C's maze, so it wasn't chosen for being easy. An untrained agent reaches a goal in 3–4% of 4096-step episodes here, against 5% in hard_maze, where E4 learns.
+  - What it gives up: the map can now be learned into the weights by any backbone, so what only memory can carry is this episode's goal. E6 tier 2 is no longer the reference at identical settings; the nearest single-goal reference is E6's checkpoints scored on `perfect15x6_*` (E6 "Harder held-out tier").
+  - Transfer targets (single goal, 4096 steps), 25 rooms: the other 15 `hard15x6_*`, `perfect15x6_*`, medium_maze and hard_maze. The 15 other hard15x6 layouts show how much of what the agent learned is specific to its maze.
+
+| Arm | After a find | What memory can carry | Told | Backbones | Runs |
+|---|---|---|---|---|---|
+| A (main) | goal stays, agent respawns (random position and heading) | where the goal is | nothing / own position (P3 grid code) | MLP, FS16, LSTM-BPTT256 | 30 |
+| B (control, the old arm C) | agent stays, new goal | nothing a fixed-layout policy lacks: the map fits in the weights | goal vector | MLP, LSTM-BPTT64 at lr 1e-4 | 10 |
+
+- Dropped Nov 24: the old 16-layout arm B (new goals in 16 layouts, told nothing or the goal vector) and its hypothesis H14, which need the layout to change between episodes. H13 is unchanged; H15 now belongs to arm B.
+- Optional: arm A × LSTM-BPTT64 as a second window, if slots allow (+10 runs).
+
+**Measures.**
+- Normalised latency per goal index: steps × `max_speed` / navmesh path length.
+- Mirowski's latency ratio R = ℓ₁ / mean(ℓ₂…), with the share of episodes reaching each goal next to it.
+- The causal check: the same checkpoint with its memory wiped at each find (LSTM state zeroed, frame stack cleared).
+- Single-goal CR / SPL / transfer and the goal-vector descriptors, so E8 sits next to E6.
+- The collapse check from the 16-layout pilot (`e8_multi_goal/rollout_diag.py` on Euler): mean speed and turn command, share of stuck 64-step windows and coverage, at iterations 100 / 300 / 500 / 1000.
+- Seeds 100–104, aux losses off, early stopping off (the eval score becomes goals per episode, so E8's AUC is compared only within E8).
+- The single-maze pilot (6 runs on seed 100) counts toward the sweep.
+
+**Implementation.** New key `env.on_goal: end | respawn | new_goal`, default `end`. When it isn't `end`, a goal event moves the agent or the goal without `terminated`, a one-step goal-event bit goes into the proprio, and `goal_latencies` goes into `utils/metrics.py`. The file list and tests are in the spec.
+- Code (Nov 23, E8 session), all defaults reproducing the old behaviour:
+  - `env.on_goal` and `env.information.goal_event_slot` (`configs/env/base_env.yaml`, `envs/navigation_env.py`, `envs/env_utils.py`);
+  - `FrameStackWrapper.forget`;
+  - goal counting in `evaluate_policy` ("Eval Goals per Episode");
+  - `goal_latencies` / `latency_ratio` / `evaluate_goal_latencies` in `utils/metrics.py`;
+  - `transfer_cfg` scoring one goal per episode;
+  - storage suffixes `_og:<mode>` / `_gev`.
+- Tests and launcher: `tests/test_multi_goal.py` (11 tests) and `scripts/e8_multi_goal.sh`.
+- **lr:** arm B's goal-vector LSTM runs at 1e-4. `e6_goal_lr` (E6 section) showed that at 1e-4 the one-maze LSTM told the goal vector no longer stalls (AUC 0.60–0.86, held-out 90–94% on every seed, against AUC 0.29–0.96 at 3e-4), though it learns more slowly than the healthy 3e-4 seeds and its transfer cost stays. The user confirmed 1e-4 on Nov 24 ("use 1e-4 learning rate"); it is the default of `E8_GOAL_LSTM_LR` in `scripts/e8_multi_goal.sh`. Arm A's LSTM-BPTT256 stays at 3e-4.
+- **Bug fixed in the sweep script (E8 session, Nov 24):** the MLP runs were OOM-killed at the default 2G in the final single-goal scoring ("Evaluating completion rate"). Every E8 run now requests 4G.
+
+**Single-maze pilot, the only E8 run for now (Nov 24).** Launcher 22224181 (`E8_PILOT=1`, `--time=96:00:00`), timestamp 20261124_140957 (folder `multirun/20261124_140957/`), training jobs 22224401–22224406, seed 100, 6 runs in `hard15x6_00`:
+- arm A × {nothing, position} × {MLP, LSTM-BPTT256 at 3e-4};
+- arm B × goal vector × {MLP, LSTM-BPTT64 at 1e-4}.
+
+The MLP results come within about 4 h, the two arm-A LSTMs in about 12 h (72 h timeout). No full sweep until the pilot reports and the user says go; the sweep then continues on this timestamp (`E8_TIMESTAMP=20261124_140957`).
+
+**Go / no-go after the pilot.**
+1. **It learns at all.** The arm-A MLP must clearly beat the untrained agent (0.04 goals per 4096-step episode in this maze) and not show the circling collapse of the 16-layout pilot (turn command at ±1, stuck in > 90% of 64-step windows). If it collapses again in one maze, run one single-goal control first (`env.on_goal=end`, MLP, same maze), which separates the multi-goal protocol from the maze, before any reward change. Reward changes (shaping, curriculum) are the user's call; the user ruled out a stuck penalty on Nov 23.
+2. **Episode length:** at least 4 goals in 90% of episodes, else 8192 steps.
+3. **Arm A:** the LSTM told the position should show R > 1.2 and a wiped-memory gain. If it doesn't, check the recurrent rollout and the goal-event bit before running the sweep. If the LSTM is flat even told the position, E8 has a design problem, and more seeds won't fix it.
+4. **Arm B:** R ≈ 1 for both backbones is the expected control result.
+
+**Earlier pilots (both cancelled or superseded, not part of the sweep).**
+- **Easy-tier pilot (Nov 23):** launcher job 22051509, timestamp 20261123133806, seed 100, 6 runs on E6's 16 `train_*` mazes with 2048-step episodes. The two arm-A LSTM-BPTT256 runs were cancelled after about 4 h; the other 4 finished:
+
+  | Arm | Told | Backbone | Goals / episode (memory wiped) | ≥ 4 goals | Latency goal 1 | Later goals | Single-goal CR |
+  |---|---|---|---|---|---|---|---|
+  | A respawn | nothing | MLP | 25.4 (25.4) | 88% | 1.50 | 1.51 | 94% |
+  | A respawn | position | MLP | 19.0 (19.0) | 89% | 1.57 | 1.65 | 98% |
+  | B new goal | goal vector | MLP | 22.2 (22.2) | 92% | 1.66 | 1.73 | 100% |
+  | B new goal | goal vector | LSTM-BPTT64 | 34.6 (34.1) | 100% | 1.63 | 1.56 | 100% |
+
+  The memoryless MLP finds its first goal as fast as the later ones, and wiping the LSTM's memory costs it half a goal in 35. These mazes leave memory nothing to save; the user called them too simple to show a difference.
+- **16-layout hard pilot (Nov 24):** launcher 22180704, timestamp 20261124085559, the same 6 runs on `hard15x6_00..15` redrawn every episode, 4096 steps, plus arm B's goal-vector LSTM at 1e-4 (job 22181882). Every run collapsed to about 0 goals: eval goals per episode over the last evals 0.00–0.10 (MLP), 0.00 and 0.04–0.08 (arm-A LSTMs), 0.00 (arm-B LSTMs). Training return fell to −0.244, the discounted time penalty with no goal at all, with value loss about 0. All runs were cancelled after about 5 h at the user's request.
+  - Rollouts of the arm-A MLP told nothing (64 episodes of 4096 steps): at iteration 1000 it circles in place, at full speed (0.92) with the turn command pinned at ±1, stuck in 97% of 64-step windows, 0.11 goals per episode. The easy-tier MLP reaches 2.36 goals per episode zero-shot in the same mazes and covers 48% of them, so a working policy exists; training never found it.
+  - Cold start (untrained agent, share of 4096-step episodes with at least one goal): hard_maze 5%, medium_maze 9%, `train_*` 13–20%, `hard15x6_00` 3–4%, `hard15x6_*` 6–7%. One hard15x6 layout gives training about hard_maze's start, so layout diversity was the remaining difference.
+- **Separate clone.** E8 runs from `/cluster/scratch/eazevedo/semproj/e8_multi_goal/code`: Euler's HEAD 04ced13 with the local tree rsynced over it, md5-checked. `hydra.runtime.cwd` of the runs is the clone. The shared `~/semproj-rl-comparison` isn't synced. Never re-sync with `--delete` without excluding `multirun/` and `outputs/`; scratch purges files after about two weeks without access.
+
+**Corrections to the spec (plan session, Nov 23), all carried into it.**
+- **The LSTM's window: BPTT256 in arm A, not only BPTT64.** A trial runs about 90 steps at full speed (mean path 1133 units at 13 per step) and several hundred with search, so arm A's memory has to span it. In E2 (K = 2, L = 128), LSTM-BPTT64 solved 1/5 seeds and BPTT256 4/5. So arm A runs LSTM-BPTT256 (4 envs per minibatch, E2's pairing of 1024 samples per minibatch, 128 updates per iteration), with BPTT64 as an optional second window. Arm B needs less, so BPTT64 with 16 envs per minibatch.
+- **Keep the goal-event slot in the single-goal scoring.** It is sized by its own key, `env.information.goal_event_slot` (true for every E8 run), so `on_goal=end` scoring keeps the input size the checkpoint was trained with, with the slot at 0.
+- **The memory-wipe comparison is paired.** The same checkpoint runs on the same episodes, with and without the wipe, so use a paired test over seeds (paired t or Wilcoxon signed-rank, Holm across arms), not Welch's t. Welch stays for LSTM vs MLP.
+- **A loop-free training set would overwrite E6's training mazes.** Fixed Nov 24: `generate_mazes.py --train-name hard15x6` (E8 session), so E6's `train_*` are untouched.
+
+**Cost (one maze, Nov 24).** 40 runs (30 A + 10 B, the pilot's 6 included), about 280–420 slot-hours. No run stops early. Ray casting scales with the wall count, so one hard15x6 layout costs the same per iteration as 16:
+- the 10 arm-A LSTM-BPTT256 runs: 12–28 h each (90–100 s/it in a 10-iteration probe, 40–45 s/it in the 16-layout pilot; `timeout_min=4320`, since one config's speed varies up to 2× between nodes);
+- 15 MLP runs (A 10, B 5): about 3.7 h (13 s/it);
+- 15 FS16 / LSTM-BPTT64 runs (A 10, B 5): about 6 h (22 s/it);
+- final scoring (latency with and without the wipe, single-goal CR / SPL, 25 transfer targets): about 10–35 min per run.
+
+On 16 slots the BPTT256 runs set the wall-clock time. Implementation and tests are done. `utils/metrics.py` was rescored by the loop-closure session on Nov 21–22, so check with it before editing.
+
+### E9: Several objects fetched in turn ("remember where you saw it") — 6-run pilot (proposed and implemented Nov 30)
+
+The full spec is `reports/E9 multi-object memory spec.md`. E9 keeps the agent in place after each find (no
+teleport) and keeps memory useful. Four coloured objects are placed per episode in medium_maze, and the agent is told
+which colour to fetch next. After each pickup another object becomes the target. Objects passed while searching for
+earlier targets can then be fetched directly. This is the Memory Maze design (Pasukonis et al. 2022), mapped onto
+the three routes:
+- **Perceive:** the objects as landmarks.
+- **Remember:** where each was seen.
+- **Be told:** the colour, and in arm T also the target's bearing.
+
+The primary measure is the latency to targets seen before they were drawn against unseen ones, with the memory wiped
+at each pickup as the causal check (H16–H18). Pilot launched Nov 30 (launcher 23062173, timestamp 20261130_103610, seed 100, 6 runs). No sweep
+until the user approves.
 
 ### Stretch (only if slots are idle)
 - **One converted hospital floor plan** with the final config as a demo figure (for eCAADe).
@@ -751,7 +907,20 @@ Reuse Figures 2 and 4 and add **trajectory statistics** that matter for occupant
 - occupancy heatmaps per design choice;
 - DTW to the funnel path (already implemented).
 
-The story for architects is that design choices change *how* agents move, not only whether they arrive. A memoryless agent and a recurrent agent with the same success rate can produce very different circulation heatmaps, and that matters for using them in Arxitect.
+The story for architects is that a learned wayfinding agent's verdict on a space depends on how the agent is built, not only on the space. Design choices change *how* agents move, not only whether they arrive: a memoryless agent and a recurrent agent with the same success rate can produce very different circulation heatmaps, and that matters for using them in Arxitect.
+
+**The case for using learned agents as proxies already exists.** Arabsheibani et al. (IJGIS 2026) use PPO agents as "competent wayfinder" proxies to rate route instructions on 742 floorplans and real shopping malls. Their agent is memoryless and sees a symbolic decision-point graph. They name the missing memory and landmarks as limitations.
+
+**The mapping for designers** (Nov 29):
+- **Perceive = landmarks and distinctive surfaces.** E1 asks whether a distinctive wall colour works as one; it made no difference.
+- **Remember = a cognitive map.** In look-alike spaces, the twin rooms (E2), only memory agents choose correctly.
+- **Be told = signage.** E3T asks how often a sign must repeat for an agent with a given memory.
+
+The practical message: a memoryless proxy is adequate in ordinary floorplans (E1, E3), but it misjudges layouts with repeated, visually identical spaces, where both memory and signage spacing decide the outcome.
+
+**Evidence so far for "different movement at similar success"** (rescored Nov 23): in the twin rooms, the memory agents' revisit fraction `rev` is about 0, against 0.02–0.08 for the MLP. In medium_maze the LSTM revisits more than the MLP (`rev` 0.15 vs 0.07, E1), so memory doesn't always mean tidier paths.
+
+**Claim limits:** there is no comparison with human data. We can say which agent choices change the verdict, not that any agent predicts people. Check CumInCAD before claiming "first".
 
 ### Cut (and say so in the paper's "limitations")
 
@@ -761,10 +930,21 @@ VLA/LLM baseline, SAC, transformer/SSM backbones, learned grid cells (Banino), c
 
 - **Navigation RL:** Mirowski 2017 (aux losses), Banino 2018 (grid cells), Wijmans 2020/2023 (PointGoal, emergent maps), EDEN (arXiv 2506.03046, grid cells + PPO).
 - **Memory benchmarks:** Ni et al. 2023 (memory length vs credit-assignment length, Passive T-maze), Memory Gym, POPGym, MiniGrid-Memory.
+- **Recent memory-architecture comparisons** (checked Nov 29). Each ranks memory models on memory tasks, and none varies what the agent is told against memory demand:
+  - **RLBenchNet** (Smirnov & Gu 2025, arXiv 2505.15040): PPO with MLP, frame stack, LSTM, GRU, Transformer-XL, GTrXL and Mamba(-2) on MuJoCo, Atari, masked control and MiniGrid. Not navigation.
+  - **SRU** (Yang et al. 2025, ETH RSL, arXiv 2506.05997): a legged robot doing mapless navigation. LSTM, GRU, S4 and Mamba remember *when* things happened but not *where*. The goal is always given.
+  - **Malegaonkar et al. 2026** (arXiv 2608.05111): GRU, LSTM, RetNet, GatedDeltaNet and Mamba-2 in grid POMDPs. Exploration bonuses interact with memory, depending on the reward's structure.
+  - **Endless T-Maze** (arXiv 2601.15086): overwriting memory rather than keeping it.
+  - **MEMBOT** (arXiv 2509.11225): memory policies under random observation dropout, in robot manipulation. The closest to our telling interval.
 - **Grid codes as features:** Solstad 2006, Bartlett et al. 2022/2023, GridPE (arXiv 2406.07049), Schaeffer et al. 2022.
 - **Empirical RL methodology:** Andrychowicz 2021, Obando-Ceron & Castro "Revisiting Rainbow" (small environments give valid insight), Agarwal 2021, Patterson 2024, Jordan et al. 2024 (hypothesis-driven testing over leaderboards).
 - **Architecture/occupant simulation:** cogARCH and SimArch (heuristic wayfinding), SpaceLayoutGym (Kakooee & Dillenburger, ETH; RL that designs layouts rather than simulating occupants, worth contacting), TravelAgent (arXiv 2412.18985, LLM agents).
-- **Positioning:** "a controlled study of RL design choices for egocentric occupant-like wayfinding". Avoid claiming "first" unless a CumInCAD search confirms it.
+- **Closest RL wayfinding work:** Arabsheibani, Winter & Tomko (IJGIS 2026, 40(6):1735–1766, doi 10.1080/13658816.2025.2572790), University of Melbourne:
+  - **Setup:** PPO agents as "competent wayfinder" proxies that rate how usable route instructions are, trained in TextWorld on 742 synthetic floorplans plus shopping malls.
+  - **Agent:** an MLP of 2 × 64, observing symbolic flags of the legal turns at each decision point. It has no egocentric perception, no landmarks and no memory.
+  - **Their limitation (iv):** leaving out a memory module "understates" what humans achieve, and "adding recurrence should raise success under uncertainty". Landmark cues are listed as future work.
+  - **Fit with us:** their instructions are a form of being told, and they find a coarser 4-sector grammar works better under uncertainty. We supply the egocentric perception, memory and landmark dimensions they leave out. Cite them as the motivation for the application angle.
+- **Positioning (Nov 29):** "when does an egocentric RL wayfinding agent need memory, and when can perception, being told or its own body stand in for it". Don't present the work as a memory-architecture comparison; the papers above already do that. Avoid claiming "first" unless a CumInCAD search confirms it.
 
 ## 5. Budget
 
@@ -785,16 +965,30 @@ If the pilot comes in slower, cut in this order: E4 Stage 3 to medium_maze only 
 
 | | Content |
 |---|---|
-| Fig. 1 | Testbed: ray-cast agent, room tiers, twin-room task, the three routes (perceive / remember / be told) |
-| Fig. 2 | Left: E1 place-code audit, with memory gain vs aliasing score (E1a) as an inset. Right: E4 theme effects by tier, with τ |
-| Fig. 3 | **E2 headline:** success vs *L* per backbone, with BPTT inset |
-| Fig. 4 | E3 information × backbone heatmap, open vs dead-end layout |
-
-`scripts/paper_figures.py` draws every data figure from the saved seed folders (`+figure.name=e1|e1b|e2|e3|e4`), as .pdf, .png and a .csv of the plotted numbers under `<storage>/figures/<timestamp>/`. The E1–E3 sweep scripts call it at the end; for E4, run `scripts/e4_promotion.py` first. Fig. 2's panels are separate files (`fig2_left`, `fig2_right`) because they come from different sweeps. Fig. 1 is a hand-made diagram. Two choices made there: the memory gain is always LSTM − MLP, not "best recurrent", to follow the GRU trigger rule, and Fig. 3's lines show the LSTM and GRU at BPTT 64 (the window they share) while the side heatmap shows every LSTM window.
+| Fig. 1 | Testbed: ray-cast agent, room tiers, twin-room task, the three routes (perceive / remember / be told), mapped to landmarks / cognitive map / signage for the wayfinding reader |
+| Fig. 2 | **Floorplans don't need memory:** E1 place-code audit (`fig2_left`) next to E3's information × backbone heatmap in four_room and C_maze. The aliasing inset is dropped, since H7 is not supported |
+| Fig. 3 | E2: success vs *L* per backbone, with BPTT inset. This is the replication of the known memory ranking, the base for Fig. 4 |
+| Fig. 4 | **Headline (Nov 29), E3T at *L* = 64:** success vs how often the cue is told (1, 4, 16, 64, never) per backbone, with a chance line. The pose probe shows where the body holds the cue (`+figure.name=e3t`) |
 | Table 1 | Memory diagnostics (reset at junction, probe accuracy) |
-| Appendix | Full configs, per-room numbers, capacity curve, protocol rules, compute |
+| Appendix | Full configs, per-room numbers, capacity curve, protocol rules, compute; E4 theme effects by tier with τ (was Fig. 2 right), e4_lc_routing, E5–E7 |
 
-**Draft abstract.** Reinforcement learning agents for indoor wayfinding are built from many design choices: observation space, memory architecture, auxiliary losses, action space, reward. Each has usually been evaluated in a different environment. In a controlled 2D ray-cast testbed, we find that these choices are not independently good or bad. They trade off according to how the agent obtains the information it needs: by perceiving it, remembering it, or being told it. A seemingly robust result, that memoryless agents outperform recurrent ones, disappears once an unintended place code is removed from the observation. In visually identical twin rooms, each architecture fails at a predictable memory horizon. Providing goal or position information, including a training-free hand-crafted grid-cell code, substitutes for memory in open layouts but not in dead-end mazes. We release the testbed and a staged, budget-aware ablation protocol.
+Fig. 2 as a combined E1 + E3 panel and the appendix move are layout decisions only; `paper_figures.py` still draws them as separate files.
+
+`scripts/paper_figures.py` draws every data figure from the saved seed folders (`+figure.name=e1|e1b|e2|e3|e3t|e4`), as .pdf, .png and a .csv of the plotted numbers under `<storage>/figures/<timestamp>/`. The E1–E3 sweep scripts call it at the end; for E4, run `scripts/e4_promotion.py` first. Fig. 2's panels are separate files (`fig2_left`, `fig2_right`) because they come from different sweeps. Fig. 1 is a hand-made diagram. Two choices made there: the memory gain is always LSTM − MLP, not "best recurrent", to follow the GRU trigger rule, and Fig. 3's lines show the LSTM and GRU at BPTT 64 (the window they share) while the side heatmap shows every LSTM window.
+
+**Draft abstract (rewritten Nov 29 from the E1–E3T results; the Oct 29 version stated hypotheses that E1 and E3 did not support).**
+
+Reinforcement learning agents are starting to be used as proxies for human wayfinders, to judge how usable a building or its route instructions are. Such proxies are usually memoryless, and memory-architecture benchmarks don't say when that matters, because they fix what the agent is given.
+
+In a controlled 2D ray-cast testbed, we vary the information an agent needs along three routes: it can perceive it, remember it, or be told it.
+- **Floorplans:** in standard floorplans, recurrent agents never significantly beat memoryless ones. Removing a suspected visual shortcut does not change this, so these layouts do not test memory.
+- **Twin rooms:** in visually identical twin rooms, where a cue must be carried to a decision point, memory becomes necessary.
+- **Telling:** repeating the cue every *k* steps replaces exactly as much memory as the agent has. A memoryless agent fails once the cue repeats every 16 steps or less often. A 16-frame stack succeeds while the last telling still falls within its 16 frames. An LSTM succeeds at every interval.
+- **The body:** between tellings, memoryless agents can carry the cue in their own heading, a form of memory that grid benchmarks cannot show.
+
+These results tell practitioners when a memoryless wayfinding proxy suffices and when its verdict on a space will be wrong. We release the testbed and its configs.
+
+*(Rewrite after E6–E8 and any final-seed runs.)*
 
 *(The abstract states the hypothesised results. Rewrite it after the data is in.)*
 
@@ -823,6 +1017,9 @@ AAAI-27 workshops (Nov 20) are skipped: the main results won't exist by then. Ba
 | E3: the grid code doesn't beat xy / Fourier features | Expected under H5 and consistent with Bartlett et al. 2022. It's a clean negative result that supports a cheap baseline over learned grid cells. |
 | Stage-1 rankings don't transfer (τ < 0.4) | Report it. It answers "is easy-room screening valid?", which is itself a methodological contribution. |
 | Compute overrun | Cut order in §5. |
+| Reviewers read it as another memory-architecture benchmark (RLBenchNet, SRU, Malegaonkar et al. 2026, POPGym) | Lead with E3T (telling × memory) and the floorplan negative result, and present E2 as a replication. Don't rank backbones in the abstract or the figures' titles (Nov 29). |
+| A paper found later already crosses telling with memory demand | Then the contribution rests on the floorplan audit, the body-memory confound and the wayfinding-proxy angle. Search again before submission. |
+| The headline rests on screening/E1–E3 seeds (100–104), not final seeds | Rerun E3T at *L* = 64 on seeds 1000–1009 before claiming it (seed-set rule, Validity pitfall 11). |
 
 ## Key references
 

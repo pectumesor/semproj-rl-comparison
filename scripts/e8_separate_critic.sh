@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ETH_USERNAME=eazevedo
+PROJECT_NAME=semproj
+SCRATCH=/cluster/scratch/${ETH_USERNAME}/${PROJECT_NAME}
+VENV=${HOME}/venvs/${PROJECT_NAME}   # uv venv, pinned by requirements.txt (replaced miniforge3, Nov 21)
+# Under sbatch the script runs from a copy in /var/spool/slurm, so BASH_SOURCE
+# points there; resolve the repo from the submission directory instead.
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    PROJECT_ROOT="$(git -C "${SLURM_SUBMIT_DIR}" rev-parse --show-toplevel)"
+else
+    PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+
+# eth_proxy gives the login node outbound internet (needed by pip/wandb).
+module load eth_proxy
+
+if [ ! -x "${VENV}/bin/python" ]; then
+    echo "No venv at ${VENV}. Create it with uv first:" >&2
+    echo "  uv venv --python 3.11 ${VENV}" >&2
+    echo "  uv pip install --python ${VENV}/bin/python --no-deps -r ${PROJECT_ROOT}/requirements.txt" >&2
+    exit 1
+fi
+# The submitit jobs run the launcher's sys.executable, i.e. this venv's python
+set +u
+source "${VENV}/bin/activate"
+set -u
+
+# E8 separate critic follow-up (Dec 2, user: "both separate critic and discrete action, so one run with separate critic
+# with continueous and another with separate critic and discrete acitons. Aslo for the LSTM case, run separate critic
+# with auxiliary losses. Also do GRU with separate critic"). In the training probe (scripts/e8_lstm_training_probe.sh,
+# 20261201_103322) the told-nothing LSTM-BPTT64 learned in 5 of 5 seeds with discrete actions (13-25 eval goals per
+# episode) and in every finished seed with separate actor and critic networks (17-21), against 1 of 5 before. The
+# separate critic with continuous actions is that probe's lstm_sep arm and is not rerun here. Each arm below is a
+# separate critic run on the probe's seeds and settings:
+#   lstm_sep_disc     LSTM, discrete 3 actions
+#   lstm_sep_lc       LSTM + loop closure aux 0.1 (E8's 80 / 160 thresholds, backbone routing, depth off since its
+#   lstm_sep_lc_disc  target is in the input unless masked), continuous / discrete; e8_lc_coeff's best setting
+#   gru_sep           GRU-BPTT64, continuous / discrete
+#   gru_sep_disc
+# Read like the probe: seeds that learn (eval goals per episode above 2 by iteration 1000) and the final level.
+#   sbatch --job-name=e8_separate_critic_launcher --time=72:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=8G \
+#       --output=/cluster/scratch/eazevedo/semproj/e8_separate_critic/launcher_%j.out scripts/e8_separate_critic.sh
+# 4G per job: the probe's separate critic runs peaked at 1.4-2.1 GB (sacct MaxRSS), and at 6G the per-user memory
+# cap (QOSMaxMemoryPerUser) let only ~4 run at once
+GROUP_NAME="e8_separate_critic"
+read -r -a SEEDS <<< "${E8_SEP_SEEDS:-100 101 102 103 104}"
+EPISODE=4096
+TARGET_EPISODE=4096
+LSTM_LR=3e-4                      # E0's LSTM rate, the pilot's arm A
+GOAL_RADIUS=16
+TIMEOUT=1440                      # min; the probe's separate critic runs took 6 h 46-50 min with their scoring
+NOW=${E8_SEP_TIMESTAMP:-$(date +"%Y%m%d_%H%M%S")}
+STORAGE=${SCRATCH}/${GROUP_NAME}
+
+# Keep W&B and Hydra off the home folder's file quota
+export WANDB_DIR=${STORAGE}/wandb
+export WANDB_CACHE_DIR=${STORAGE}/wandb/cache
+export WANDB_DATA_DIR=${STORAGE}/wandb/data
+mkdir -p "${WANDB_DIR}" "${WANDB_CACHE_DIR}" "${WANDB_DATA_DIR}"
+
+join() { local IFS=","; echo "$*"; }
+
+# The E8 maze since Nov 29, and the pilot's transfer targets
+MAZE="rooms/medium_maze.json"
+TARGETS="[$(cd "${PROJECT_ROOT}" && ls rooms/procgen/hard15x6_*.json rooms/procgen/perfect15x6_*.json \
+    rooms/medium_maze.json rooms/hard_maze.json | grep -v "${MAZE}" | paste -sd, -)]"
+
+# run <label> <memory per job> [overrides...]: arm A told nothing (respawn after each goal), the pilot's settings
+run() {
+    local label=$1 mem=$2
+    shift 2
+    python scripts/train.py --multirun \
+        hydra/launcher=euler \
+        hydra.sweep.dir="${STORAGE}/multirun/${NOW}/${label}" \
+        hydra.launcher.submitit_folder="${STORAGE}/logs/%j" \
+        hydra.launcher.timeout_min="${TIMEOUT}" \
+        hydra.launcher.mem_per_cpu="${mem}" \
+        env.room_path="${MAZE}" \
+        env.on_goal=respawn \
+        env.information.goal_event_slot=true \
+        algorithm.early_stopping.enabled=false \
+        env.range_type=fixed \
+        env.max_range=1000 \
+        "env.transfer.rooms=${TARGETS}" \
+        env.transfer.max_steps="${TARGET_EPISODE}" \
+        env.goal_radius="${GOAL_RADIUS}" \
+        env.colour_mode=off \
+        env.goal_mode=random \
+        env.information.reserve_info_slots=true \
+        env.information.goal_info=none \
+        env.information.position_info=none \
+        env.gamma=0.999 \
+        algorithm.max_steps="${EPISODE}" \
+        wandb.group="${GROUP_NAME}" \
+        seed="$(join "${SEEDS[@]}")" \
+        storage="${STORAGE}" \
+        timestamp="${NOW}" \
+        "$@" \
+        || echo "Some training jobs failed or hit the timeout" >&2
+}
+
+# The pilot's recurrent arm A: BPTT64 with 16 envs per minibatch (128 updates of 1024 samples), clip head, here with
+# separate actor and critic networks
+SEP64=(backbone.bptt_window_size=64 algorithm.minibatch_size=16 algorithm.lr="${LSTM_LR}" backbone.separate_critic=true)
+# e8_lc_coeff's loop closure setting (12.4 goals per episode on seed 100 at 0.1)
+LC=(head.auxiliary_head.enabled=true head.auxiliary_head.depth_coeff=0.0 head.auxiliary_head.loop_closure_coeff=0.1
+    head.auxiliary_head.loop_closure_grad=backbone head.auxiliary_head.eta1=80 head.auxiliary_head.eta2=160)
+
+cd "${PROJECT_ROOT}"
+run lstm_sep_disc    4G backbone=lstm_backbone "${SEP64[@]}" env.action_type=discrete &
+run lstm_sep_lc      4G backbone=lstm_backbone "${SEP64[@]}" "${LC[@]}" env.action_type=continuous &
+run lstm_sep_lc_disc 4G backbone=lstm_backbone "${SEP64[@]}" "${LC[@]}" env.action_type=discrete &
+run gru_sep          4G backbone=gru_backbone  "${SEP64[@]}" env.action_type=continuous &
+run gru_sep_disc     4G backbone=gru_backbone  "${SEP64[@]}" env.action_type=discrete &
+wait

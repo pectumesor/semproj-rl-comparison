@@ -49,6 +49,26 @@ goal_visual_radius: ${.goal_radius}  # radius of the goal disk the rays can see
 goal_mode: fixed
 min_goal_distance: 100.0  # goal_mode=random: min start-goal distance
 
+# What reaching the goal does (E8): end (the episode ends, as before) | respawn (the goal stays and the agent restarts
+# at a random point of the same layout with a random heading, at least min_goal_distance from the goal) | new_goal
+# (the agent stays and a new goal is drawn, goal_mode=random). With respawn / new_goal only the time limit ends an
+# episode, so the recurrent state, the frame stack and GAE run on across the trials of one layout, and every goal
+# earns the +1. Not with goal regions or junction shaping. Needs algorithm.early_stopping.enabled=false: the eval
+# score becomes goals per episode, and the 0.95 threshold is for a rate.
+# next_object (E9, needs objects.count >= 2 and goal_mode=random): the agent stays, and the next target is another of
+# the episode's objects, drawn uniformly from the ones it didn't just touch
+on_goal: end
+
+# Several objects per episode (E9, reports/E9 multi-object memory spec.md): count disks of radius goal_visual_radius,
+# placed per episode in the spawn regions, at least min_separation apart and min_goal_distance from the start, fixed
+# for the episode. The current target is goal_pos; on_goal=next_object moves the target from object to object. The
+# rays see every object (channel 1) in its own colour (channels 4-6), so with colour_mode off an object's colour is its
+# identity; information.target_slot tells which colour to fetch. 0 = off: one goal, as before
+objects:
+  count: 0
+  min_separation: 160.0   # two corridor widths of medium_maze
+  colours: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.4, 1.0], [1.0, 0.9, 0.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]
+
 # Subtracted from the reward on every step a wall blocks the movement (0 = reset only, as before)
 collision_penalty: 0.0
 
@@ -92,6 +112,14 @@ information:
   cue_phase: start
   # Always allocate every slot (zeros when unused) so conditions share the same input size
   reserve_info_slots: false
+  # One slot that is 1 in the observation that starts a new trial (on_goal respawn / new_goal) and 0 otherwise, so
+  # the agent knows the goal was reached, as Mirowski et al. 2017 feed the previous reward to the LSTM. Its own
+  # switch, not reserve_info_slots, so earlier runs keep their input size, and a checkpoint trained with it keeps it
+  # when scored with on_goal=end (where it stays 0)
+  goal_event_slot: false
+  # One-hot of the current target's colour, sized env.objects.count (E9), appended after the goal event slot. Its own
+  # switch, so earlier runs keep their input size
+  target_slot: false
   seed: 0                     # orientations/phases of the grid code and the random Fourier features
   grid:
     modules: 4

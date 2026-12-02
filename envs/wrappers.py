@@ -69,10 +69,21 @@ class FrameStackWrapper(gym.Wrapper):
 
         return {key: val.clone() for key, val in self._stack.items()}, reward, terminated, truncated, info
 
+    def forget(self, mask: torch.Tensor) -> dict:
+        """
+        Fill the stack of every env in mask with its newest frame, as reset() does, without resetting the env:
+        the frame stack's memory wiped mid-episode (E8's wiped-memory check). Returns the stacked observation.
+        """
+        for key, stack in self._stack.items():
+            newest = stack[mask, -1:]                                              # (M, 1, ...)
+            stack[mask] = newest.expand(-1, self.stack_size, *newest.shape[2:])
+        return {key: val.clone() for key, val in self._stack.items()}
+
     def record_rollout(self, backbone_type, agent, steps, cfg: DictConfig):
         if backbone_type != "mlp": # Recurrent backbones (lstm, gru)
             return self.record_recurrent_rollout(agent, cfg.backbone.lstm_num_layers,
-                                                  cfg.backbone.lstm_backbone_feature_dim, steps)
+                                                  getattr(agent, "state_size", cfg.backbone.lstm_backbone_feature_dim),
+                                                  steps)
         else:
             return self.record_mlp_rollout(agent, steps)
         
