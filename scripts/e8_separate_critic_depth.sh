@@ -38,8 +38,10 @@ set -u
 #   lstm_sep_dlc_disc   the same, discrete 3 actions
 #   lstm_sep_mask       control: masked, room_local, no aux, continuous
 #   lstm_sep_mask_disc  the same, discrete
-#   sbatch --job-name=e8_sep_depth_launcher --time=72:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=8G \
+#   sbatch --job-name=e8_sep_depth_launcher --time=72:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G \
 #       --output=/cluster/scratch/eazevedo/semproj/e8_sep_depth/launcher_%j.out scripts/e8_separate_critic_depth.sh
+# 4G for the launcher: its Hydra/submitit processes (one per arm) each hold ~0.45 GB once torch is imported;
+# the 5-arm launcher peaked at 2.3 GB, the probe's 6 at 2.6 GB (sacct MaxRSS)
 GROUP_NAME="e8_sep_depth"
 read -r -a SEEDS <<< "${E8_SEP_DEPTH_SEEDS:-100 101 102 103 104}"
 EPISODE=4096
@@ -48,6 +50,8 @@ LSTM_LR=3e-4                      # E0's LSTM rate, the pilot's arm A
 GOAL_RADIUS=16
 TIMEOUT=1440                      # min; the probe's separate critic runs took 6 h 46-50 min with their scoring
 NOW=${E8_SEP_DEPTH_TIMESTAMP:-$(date +"%Y%m%d_%H%M%S")}
+# Only these arms when set, e.g. to rerun one into the same timestamp (E8_SEP_DEPTH_ARMS="lstm_sep_dlc_disc")
+ARMS=${E8_SEP_DEPTH_ARMS:-}
 STORAGE=${SCRATCH}/${GROUP_NAME}
 
 # Keep W&B and Hydra off the home folder's file quota
@@ -67,6 +71,7 @@ TARGETS="[$(cd "${PROJECT_ROOT}" && ls rooms/procgen/hard15x6_*.json rooms/procg
 run() {
     local label=$1 mem=$2
     shift 2
+    [[ -n "${ARMS}" && " ${ARMS} " != *" ${label} "* ]] && return 0
     python scripts/train.py --multirun \
         hydra/launcher=euler \
         hydra.sweep.dir="${STORAGE}/multirun/${NOW}/${label}" \

@@ -139,10 +139,11 @@ def parse_name(name: str) -> dict:
             value, flag = value.rsplit("_", 1)
             fields[flag] = "True"
         fields[key] = value
-    # Short values of over-long names (train.run_names)
-    for key, short, long in (("act", "cont", "continuous"), ("og", "nobj", "next_object")):
-        if fields.get(key) == short:
-            fields[key] = long
+    # Short values of over-long names (train.run_names), keeping any suffix: cont-bl -> continuous-bl, disc3 -> discrete3
+    for key, short, long in (("act", "cont", "continuous"), ("act", "disc", "discrete"), ("og", "nobj", "next_object"),
+                             ("colour", "rloc", "room_local")):
+        if re.match(r"[a-z]*", fields.get(key, "")).group() == short:
+            fields[key] = long + fields[key][len(short):]
     return fields
 
 def arch_label(fields: dict) -> str:

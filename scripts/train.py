@@ -149,6 +149,11 @@ def run_names(cfg: DictConfig):
     if len(storage_name.encode()) > 255:
         storage_name = (storage_name.replace("_act:continuous", "_act:cont", 1)
                         .replace("_og:next_object", "_og:nobj", 1))
+    # Then discrete<N> (disc<N>) and room_local (rloc): an E8 LSTM's name with the separate critic, loop closure and
+    # discrete actions is 256 bytes, 260 with room_local colour and depth masked
+    if len(storage_name.encode()) > 255:
+        storage_name = (storage_name.replace("_act:discrete", "_act:disc", 1)
+                        .replace("_colour:room_local", "_colour:rloc", 1))
     if len(storage_name.encode()) > 255:
         raise ValueError(f"Storage name is {len(storage_name.encode())} bytes, the limit is 255: {storage_name}")
     return architecture_name, storage_name

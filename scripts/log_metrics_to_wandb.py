@@ -35,13 +35,24 @@ def storage_name_of(run_config: dict):
 def main(cfg: DictConfig):
 
     sweep_dir = Path(cfg.storage) / "eval_metrics" / str(cfg.timestamp)
-    runs = wandb.Api().runs(f"{cfg.wandb.entity}/{cfg.wandb.project}", filters={"group": cfg.wandb.group})
+    # Newest first: a seed rerun into the same timestamp leaves its earlier runs in the group, and only the newest
+    # one matches the seed's folder
+    runs = wandb.Api().runs(f"{cfg.wandb.entity}/{cfg.wandb.project}", filters={"group": cfg.wandb.group},
+                            order="-created_at")
 
     logged = 0
+    seen = set()
     for run in runs:
         # Training runs of this sweep only (the group also holds the mean_of_means eval run)
         if str(run.config.get("timestamp")) != str(cfg.timestamp) or "variant_name" not in run.config:
             continue
+        # room_name: the room folder, which differs from room_path's for runs on several layouts (env.room_set)
+        room = run.config.get("room_name", Path(run.config["env"]["room_path"]).stem)
+        key = (room, storage_name_of(run.config), run.config["seed"])
+        if key in seen:
+            print(f"{run.name} ({run.id}) is an earlier run of a rerun seed, skipping it")
+            continue
+        seen.add(key)
         if run.state == "running":
             print(f"{run.name} ({run.id}) is still running, skipping it")
             continue
@@ -49,9 +60,7 @@ def main(cfg: DictConfig):
             print(f"{run.name} ({run.id}) already has its metrics")
             continue
 
-        # room_name: the room folder, which differs from room_path's for runs on several layouts (env.room_set)
-        room = run.config.get("room_name", Path(run.config["env"]["room_path"]).stem)
-        seed_dir = sweep_dir / room / storage_name_of(run.config) / f"seed_{run.config['seed']}"
+        seed_dir = sweep_dir / room / key[1] / f"seed_{key[2]}"
         summary = seed_metric_summary(seed_dir)
         if not summary:
             print(f"No metrics in {seed_dir} for {run.name} ({run.id}), skipping it")

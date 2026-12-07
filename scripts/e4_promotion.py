@@ -49,8 +49,10 @@ STORAGE_KEYS = ["encoder", "backbone", "frame_stack", "grid_cell", "auxiliary_he
                 "depth", "layers", "jshape", "cue", "ph", "modact", "range", "og", "obj", "denc", "mb", "bs", "fx"]
 # Short keys of names that would pass 255 bytes otherwise (train.run_names), parsed back to the full ones
 STORAGE_ALIASES = {"gc": "grid_cell", "ah": "auxiliary_head", "fs": "frame_stack"}
-# Short values of names that would pass 255 bytes otherwise, parsed back to the full ones
-STORAGE_VALUE_ALIASES = {"act": {"cont": "continuous"}, "og": {"nobj": "next_object"}}
+# Short values of names that would pass 255 bytes otherwise, parsed back to the full ones. They match the value's
+# leading word, so suffixes stay: cont-bl -> continuous-bl, disc3 -> discrete3
+STORAGE_VALUE_ALIASES = {"act": {"cont": "continuous", "disc": "discrete"}, "og": {"nobj": "next_object"},
+                         "colour": {"rloc": "room_local"}}
 # Switches written as a bare _key (no value): the goal event slot (E8) and the target slot (E9)
 STORAGE_FLAGS = ("gev", "tgt")
 _KEY_SPLIT = re.compile(r"_(?=(?:" + "|".join(STORAGE_KEYS + list(STORAGE_ALIASES)) + r"):)")
@@ -77,7 +79,13 @@ def parse_storage_name(name: str):
             value, flag = value.rsplit("_", 1)
             fields[flag] = "True"
         fields[key] = value
-    return {key: STORAGE_VALUE_ALIASES.get(key, {}).get(value, value) for key, value in fields.items()}
+    return {key: long_value(key, value) for key, value in fields.items()}
+
+def long_value(key: str, value: str):
+    """A short value of an over-long name under its long one, keeping any suffix: ('act', 'cont-bl') -> 'continuous-bl'"""
+    head = re.match(r"[a-z]*", value).group()
+    aliases = STORAGE_VALUE_ALIASES.get(key, {})
+    return aliases[head] + value[len(head):] if head in aliases else value
 
 def theme_of(changed: set):
     if not changed:

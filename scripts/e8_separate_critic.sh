@@ -40,8 +40,10 @@ set -u
 #   gru_sep           GRU-BPTT64, continuous / discrete
 #   gru_sep_disc
 # Read like the probe: seeds that learn (eval goals per episode above 2 by iteration 1000) and the final level.
-#   sbatch --job-name=e8_separate_critic_launcher --time=72:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=8G \
+#   sbatch --job-name=e8_separate_critic_launcher --time=72:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G \
 #       --output=/cluster/scratch/eazevedo/semproj/e8_separate_critic/launcher_%j.out scripts/e8_separate_critic.sh
+# 4G for the launcher: its Hydra/submitit processes (one per arm) each hold ~0.45 GB once torch is imported;
+# the 5-arm launcher peaked at 2.3 GB, the probe's 6 at 2.6 GB (sacct MaxRSS)
 # 4G per job: the probe's separate critic runs peaked at 1.4-2.1 GB (sacct MaxRSS), and at 6G the per-user memory
 # cap (QOSMaxMemoryPerUser) let only ~4 run at once
 GROUP_NAME="e8_separate_critic"
@@ -52,6 +54,9 @@ LSTM_LR=3e-4                      # E0's LSTM rate, the pilot's arm A
 GOAL_RADIUS=16
 TIMEOUT=1440                      # min; the probe's separate critic runs took 6 h 46-50 min with their scoring
 NOW=${E8_SEP_TIMESTAMP:-$(date +"%Y%m%d_%H%M%S")}
+# Only these arms when set, e.g. to rerun one into the same timestamp (E8_SEP_ARMS="lstm_sep_lc_disc"). The first
+# attempt's W&B runs stay in the group: log_metrics_to_wandb.py logs only the newest run of each seed
+ARMS=${E8_SEP_ARMS:-}
 STORAGE=${SCRATCH}/${GROUP_NAME}
 
 # Keep W&B and Hydra off the home folder's file quota
@@ -71,6 +76,7 @@ TARGETS="[$(cd "${PROJECT_ROOT}" && ls rooms/procgen/hard15x6_*.json rooms/procg
 run() {
     local label=$1 mem=$2
     shift 2
+    [[ -n "${ARMS}" && " ${ARMS} " != *" ${label} "* ]] && return 0
     python scripts/train.py --multirun \
         hydra/launcher=euler \
         hydra.sweep.dir="${STORAGE}/multirun/${NOW}/${label}" \
@@ -107,6 +113,12 @@ SEP64=(backbone.bptt_window_size=64 algorithm.minibatch_size=16 algorithm.lr="${
 # e8_lc_coeff's loop closure setting (12.4 goals per episode on seed 100 at 0.1)
 LC=(head.auxiliary_head.enabled=true head.auxiliary_head.depth_coeff=0.0 head.auxiliary_head.loop_closure_coeff=0.1
     head.auxiliary_head.loop_closure_grad=backbone head.auxiliary_head.eta1=80 head.auxiliary_head.eta2=160)
+
+# A mistyped arm would skip every arm and still end COMPLETED
+LABELS="lstm_sep_disc lstm_sep_lc lstm_sep_lc_disc gru_sep gru_sep_disc"
+for arm in ${ARMS}; do
+    [[ " ${LABELS} " == *" ${arm} "* ]] || { echo "Unknown arm in E8_SEP_ARMS: ${arm} (arms: ${LABELS})" >&2; exit 1; }
+done
 
 cd "${PROJECT_ROOT}"
 run lstm_sep_disc    4G backbone=lstm_backbone "${SEP64[@]}" env.action_type=discrete &

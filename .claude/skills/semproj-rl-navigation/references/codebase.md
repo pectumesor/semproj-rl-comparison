@@ -41,8 +41,7 @@ Rules that come with these knobs:
 - `scripts/paper_figures.py`: the paper's data figures (`+figure.name=e1|e1b|e2|e3|e4`) plus the E2 diagnostics table and the E4 Kendall τ, saved under `<storage>/figures/<timestamp>/` with a .csv of the plotted numbers. Memory gain = LSTM − MLP, never best of LSTM and GRU. E4 reads `<storage>/promotion/<timestamp>.json`, and `+figure.compare=<json>` adds τ between stages.
 - `scripts/e4_promotion.py`: E4 survivors between stages. `seed_stats.py` imports its `iqm`, `stratified_bootstrap_ci` and `parse_storage_name`.
 - `run_names(cfg)` in `scripts/train.py` gives a run's (architecture name, storage name). Import it to locate a config's seed folders instead of rebuilding the name.
-- Sweep scripts follow the pattern `scripts/e{0,1,1b,2,3,4}_*.sh`.
-- `tests/test_experiment_features.py` holds the current tests. Most other files in `tests/` are stale.
+- Sweep scripts follow the pattern `scripts/e*_*.sh` (E0–E9).
 
 ## 1. Training run (`scripts/train.py`)
 

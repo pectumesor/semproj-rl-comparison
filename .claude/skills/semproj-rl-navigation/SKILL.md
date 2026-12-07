@@ -1,6 +1,6 @@
 ---
 name: semproj-rl-navigation
-description: Working knowledge for the semproj-rl-comparison repo, Emerson's ETH IVIA Lab semester project comparing RL design choices for indoor navigation. It covers PPO agents with 2D ray-cast observations, MLP/CNN encoders, MLP/LSTM/GRU/frame-stack backbones, Hydra configs, Euler SLURM sweeps, and the workshop paper "Perceive, Remember, or Be Told". Use this skill for any task in this repo, even if the user doesn't name it. That includes changing env/model/algorithm code, adding a config knob or room JSON, writing a sweep .sh script, debugging a training run, questions about AUC, success rate, SPL, DTW or mean-of-means metrics, and planning or analysing ablations and experiments E0–E4.
+description: Working knowledge for the semproj-rl-comparison repo, Emerson's ETH IVIA Lab semester project comparing RL design choices for indoor navigation. It covers PPO agents with 2D ray-cast observations, MLP/CNN encoders, MLP/LSTM/GRU/frame-stack backbones, Hydra configs, Euler SLURM sweeps, and the workshop paper "Perceive, Remember, or Be Told". Use this skill for any task in this repo, even if the user doesn't name it. That includes changing env/model/algorithm code, adding a config knob or room JSON, writing a sweep .sh script, debugging a training run, questions about AUC, success rate, SPL, DTW or mean-of-means metrics, and planning or analysing ablations and experiments E0–E9.
 ---
 
 # semproj-rl-comparison: working in this repo
@@ -15,8 +15,9 @@ The source of truth for *what* to run is `reports/Final paper and experiment pla
 - **Match the existing code style** (see "Style" below). This is the user's own codebase, and they want it to still read like theirs.
 - **Fix bugs you come across, and list each one** in your final message with file:line. Several important results here were changed by quiet bugs (AUC horizon, depth aux leakage, CNN pooling over rays), so the user wants to know about every fix.
 - **Training runs belong on Euler by default.** Euler is ETH's cluster (CPU, about 16 concurrent SLURM jobs). Locally, run smoke tests (`scripts/smoke_test.sh` in this skill) and short timing probes freely.
-  - Before any longer local run, state its cost and ask. A full run is 1000 iterations × 256 envs × 256 steps; the twin room at L=32 takes about 2.9 s per iteration, so about an hour per seed on the laptop. Sweeps never run locally.
+  - Before any longer local run, state its cost and ask. A full run is 1000 iterations × 256 envs × 256 steps; the twin room at L=32 takes about 2.9 s per iteration, so about an hour per seed on the laptop (Euler's 1 CPU per job is slower, 5–10 s per iteration). The repo is also checked out on Euler (`/cluster/home/eazevedo/semproj-rl-comparison`): there "locally" means a shared login node, so anything beyond a smoke test or a short probe goes through `sbatch`. Sweeps never run locally.
   - Whenever you suggest Euler, give a **ready-to-run command or script** (the matching `scripts/e*.sh` call or a `train.py --multirun hydra/launcher=euler …` line with the right `max_steps`). Don't stop at offering to write one.
+- **Keep changes small.** For coding work, also load the user-level `ponytail` skill (the smallest change that fully solves the task, and a short reply); use `ponytail-review` to review a change. This skill's ground rules and validity pitfalls still apply on top of it.
 - **LSTM is the default recurrent backbone.** GRU runs in the twin-room experiment E2, and elsewhere only under the pre-registered trigger rule in the plan (LSTM's IQM below MLP's with non-overlapping CIs). Never report "best of LSTM and GRU".
 
 ## Code map (details in `references/codebase.md`)
@@ -39,7 +40,7 @@ The source of truth for *what* to run is `reports/Final paper and experiment pla
 
 The plan's experiment settings are implemented as config keys. Their defaults reproduce the original behaviour. They include `env.colour_mode`, `env.colour_seed`, `env.goal_mode`, `env.information.*` (goal_info, position_info, goal_grid, reserve_info_slots), `env.max_turn_deg`, `env.action_type`, `env.collision_penalty`, `observation.masked_channels` and the `gru_backbone` config. The full list is in `references/codebase.md` § Experiment knobs. Before relying on a key, check `configs/` for it: the code keeps changing.
 
-`variant_name(cfg)` in `scripts/train.py` builds the storage/W&B suffix from every varied setting. **Any new knob must be added there.**
+`variant_name(cfg)` in `scripts/train.py` builds the storage/W&B suffix from every varied setting. **Any new knob must be added there.** Folder names must stay under 255 bytes (checked in `train.py`), and `e4_promotion.py`, `seed_stats.py` and `report_to_wandb.py` parse these names.
 
 ## Validity pitfalls
 
@@ -70,9 +71,8 @@ These are the ways a run in this repo can produce a clean-looking but wrong resu
 ## Running things
 
 - **Smoke test:** `bash .claude/skills/semproj-rl-navigation/scripts/smoke_test.sh <python> [hydra overrides…]`. It runs 2 PPO iterations with tiny env counts, W&B disabled, and output in a temp dir. Run it for MLP and LSTM at least, plus GRU, CNN and frame stacking if you touched shared paths.
-- **Local Python:** the system Anaconda has torch 2.1 but lacks `hydra-core`, `gymnasium`, `triangle`, `pygame`, `stable-baselines3` and `sb3-contrib`. Create a venv in the scratchpad: `python3 -m venv --system-site-packages <dir>/venv && <dir>/venv/bin/pip install "gymnasium>=0.29" omegaconf "hydra-core>=1.3" triangle pygame stable-baselines3 sb3-contrib`.
-  - **Check isolation before any `pip install`:** run `<venv>/bin/python -c "import sys; assert sys.prefix != sys.base_prefix"`. The temp cleaner can delete an old venv's `pyvenv.cfg`; its `python` then silently is base Anaconda, and pip changes the user's base environment. If the check fails, make a new venv, never reinstall into the old one.
-- **The tests in `tests/` are stale.** Many use old config keys like `cfg.model`. Don't treat their failures as regressions; write a focused new check instead.
+- **Python:** the venv `~/venvs/semproj` (uv, Python 3.11, versions pinned in `requirements.txt`) is used locally and in every sweep script. Rebuild it with `bash scripts/build_venv.sh`; add a package with `uv pip install --python ~/venvs/semproj/bin/python <pkg>` and pin it in `requirements.txt`. Never `pip install` into another Python.
+- **Tests:** the current ones are `tests/test_experiment_features.py`, `test_multi_goal.py`, `test_multi_object.py`, `test_loop_closure_respawn.py`, `test_transfer_and_encodings.py`, `test_revisit_metrics.py` and `test_loop_closure_grad.py` (about 7 min): `~/venvs/semproj/bin/python -m pytest -q <files>`, or `-k <name>` for one test. The other files in `tests/` are stale (old config keys like `cfg.model`): don't treat their failures as regressions; write a focused new check instead, next to the current ones.
 - **Euler sweeps:** see `references/euler.md` for the script template, timeouts and per-run costs.
 
 ## Evaluation and statistics conventions

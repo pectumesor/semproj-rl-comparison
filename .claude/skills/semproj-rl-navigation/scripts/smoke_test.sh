@@ -3,8 +3,8 @@
 # Not a learning test: 2 PPO iterations, few envs, W&B disabled, output in a temp dir.
 #
 # Usage: smoke_test.sh <python> [extra hydra overrides...]
-#   smoke_test.sh ./venv/bin/python backbone=lstm_backbone
-#   smoke_test.sh ./venv/bin/python observation=cnn_observation observation.frame_stack.enabled=true
+#   smoke_test.sh ~/venvs/semproj/bin/python backbone=lstm_backbone
+#   smoke_test.sh ~/venvs/semproj/bin/python observation=cnn_observation observation.frame_stack.enabled=true
 set -euo pipefail
 
 PYTHON=${1:?"usage: smoke_test.sh <python> [hydra overrides...]"}
