@@ -37,6 +37,8 @@ bash .claude/skills/semproj-rl-navigation/scripts/smoke_test.sh ~/venvs/semproj/
 # Sweeps: self-contained scripts/e*.sh, sbatch'd with --time=24:00:00 (they block on hydra/launcher=euler)
 ```
 
+**Google Cloud** (IVIA JIT Slurm cluster, second cluster): repo at `/projects/active-grace-5160/semproj-rl-comparison`, venv `/projects/active-grace-5160/venvs/semproj`, `hydra/launcher=gcloud`. Its scripts live in `gcloud_scripts/`; keep `scripts/` for Euler. The sweep copies there are generated: edit `scripts/<name>.sh`, then `bash gcloud_scripts/convert_euler_scripts.sh`. Access, capacity and the 10 Jan 2027 expiry are in the skill's `references/gcloud.md`.
+
 ## Architecture (big picture)
 
 - **`scripts/train.py`** is the Hydra entry point (`configs/base.yaml` composes `algorithm/ env/ observation/ backbone/ head/`). It builds agent → env + eval env → buffer → algorithm through `utils/factory.py`, trains, reloads `best.pt`, records a video and writes per-seed metric arrays. Device is forced to CPU.

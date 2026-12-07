@@ -74,6 +74,7 @@ These are the ways a run in this repo can produce a clean-looking but wrong resu
 - **Python:** the venv `~/venvs/semproj` (uv, Python 3.11, versions pinned in `requirements.txt`) is used locally and in every sweep script. Rebuild it with `bash scripts/build_venv.sh`; add a package with `uv pip install --python ~/venvs/semproj/bin/python <pkg>` and pin it in `requirements.txt`. Never `pip install` into another Python.
 - **Tests:** the current ones are `tests/test_experiment_features.py`, `test_multi_goal.py`, `test_multi_object.py`, `test_loop_closure_respawn.py`, `test_transfer_and_encodings.py`, `test_revisit_metrics.py` and `test_loop_closure_grad.py` (about 7 min): `~/venvs/semproj/bin/python -m pytest -q <files>`, or `-k <name>` for one test. The other files in `tests/` are stale (old config keys like `cfg.model`): don't treat their failures as regressions; write a focused new check instead, next to the current ones.
 - **Euler sweeps:** see `references/euler.md` for the script template, timeouts and per-run costs.
+- **Google Cloud sweeps** (IVIA JIT Slurm cluster, project disk expires 10 Jan 2027): see `references/gcloud.md`; files in `gcloud_scripts/`, `hydra/launcher=gcloud`.
 
 ## Evaluation and statistics conventions
 
