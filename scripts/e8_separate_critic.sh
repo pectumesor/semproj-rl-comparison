@@ -39,6 +39,8 @@ set -u
 #   lstm_sep_lc_disc  target is in the input unless masked), continuous / discrete; e8_lc_coeff's best setting
 #   gru_sep           GRU-BPTT64, continuous / discrete
 #   gru_sep_disc
+#   lstm_sep_lcfull_disc   LSTM discrete + loop closure with full routing (Mirowski et al. 2017: into the encoder too)
+#   lstm_sep_lcfull1_disc  at 0.1 / 1.0 (added Dec 7, run on Google Cloud with E8_SEP_ARMS into a new timestamp)
 # Read like the probe: seeds that learn (eval goals per episode above 2 by iteration 1000) and the final level.
 #   sbatch --job-name=e8_separate_critic_launcher --time=72:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G \
 #       --output=/cluster/scratch/eazevedo/semproj/e8_separate_critic/launcher_%j.out scripts/e8_separate_critic.sh
@@ -113,9 +115,13 @@ SEP64=(backbone.bptt_window_size=64 algorithm.minibatch_size=16 algorithm.lr="${
 # e8_lc_coeff's loop closure setting (12.4 goals per episode on seed 100 at 0.1)
 LC=(head.auxiliary_head.enabled=true head.auxiliary_head.depth_coeff=0.0 head.auxiliary_head.loop_closure_coeff=0.1
     head.auxiliary_head.loop_closure_grad=backbone head.auxiliary_head.eta1=80 head.auxiliary_head.eta2=160)
+# Mirowski et al. 2017's routing: loop closure also trains the (actor's) encoder. e4_lc_routing collapsed at full 1.0
+# with a shared actor-critic trunk; with the critic separate it only reaches the actor's encoder + LSTM (Dec 7)
+LC_FULL=(head.auxiliary_head.enabled=true head.auxiliary_head.depth_coeff=0.0 head.auxiliary_head.loop_closure_grad=full
+         head.auxiliary_head.eta1=80 head.auxiliary_head.eta2=160)
 
 # A mistyped arm would skip every arm and still end COMPLETED
-LABELS="lstm_sep_disc lstm_sep_lc lstm_sep_lc_disc gru_sep gru_sep_disc"
+LABELS="lstm_sep_disc lstm_sep_lc lstm_sep_lc_disc gru_sep gru_sep_disc lstm_sep_lcfull_disc lstm_sep_lcfull1_disc"
 for arm in ${ARMS}; do
     [[ " ${LABELS} " == *" ${arm} "* ]] || { echo "Unknown arm in E8_SEP_ARMS: ${arm} (arms: ${LABELS})" >&2; exit 1; }
 done
@@ -126,4 +132,8 @@ run lstm_sep_lc      4G backbone=lstm_backbone "${SEP64[@]}" "${LC[@]}" env.acti
 run lstm_sep_lc_disc 4G backbone=lstm_backbone "${SEP64[@]}" "${LC[@]}" env.action_type=discrete &
 run gru_sep          4G backbone=gru_backbone  "${SEP64[@]}" env.action_type=continuous &
 run gru_sep_disc     4G backbone=gru_backbone  "${SEP64[@]}" env.action_type=discrete &
+run lstm_sep_lcfull_disc  4G backbone=lstm_backbone "${SEP64[@]}" "${LC_FULL[@]}" \
+    head.auxiliary_head.loop_closure_coeff=0.1 env.action_type=discrete &
+run lstm_sep_lcfull1_disc 4G backbone=lstm_backbone "${SEP64[@]}" "${LC_FULL[@]}" \
+    head.auxiliary_head.loop_closure_coeff=1.0 env.action_type=discrete &
 wait

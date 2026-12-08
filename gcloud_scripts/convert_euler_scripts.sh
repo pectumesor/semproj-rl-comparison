@@ -34,7 +34,12 @@ for src in "${ROOT}"/scripts/*.sh; do
         NR == 2 { print "# Google Cloud copy of scripts/" name ", written by gcloud_scripts/convert_euler_scripts.sh: edit the"
                   print "# Euler script and rerun the converter. Times and memory in the comments were measured on Euler." }
         { print }
-        /^VENV=/ { print "export SBATCH_ACCOUNT=${JIT_ID} SBATCH_PARTITION=" part "   # for every sbatch in this script" }
+        /^VENV=/ { print "export SBATCH_ACCOUNT=${JIT_ID} SBATCH_PARTITION=" part "   # for every sbatch in this script"
+                   print "# W&B offline: ~140 runs initialising online at once all died in wandb.login / wandb.init (Dec 7, even at"
+                   print "# a 600 s timeout; one run alone took 2 s) and still ended COMPLETED. Each training run uploads itself"
+                   print "# while it trains (train.py: wandb beta sync --live); the end-of-sweep summary runs need a wandb sync."
+                   print "# The submitit jobs inherit these"
+                   print "export WANDB_MODE=offline WANDB_LIVE_SYNC=1 WANDB_INIT_TIMEOUT=600 WANDB_X_SERVICE_WAIT=300" }
     ' > "${dst}"
     [[ -x ${src} ]] && chmod +x "${dst}"
     n=$((n + 1))

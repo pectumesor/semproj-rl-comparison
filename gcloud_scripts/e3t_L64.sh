@@ -8,6 +8,11 @@ PROJECT_NAME=semproj
 SCRATCH=/projects/${JIT_ID}/results/${PROJECT_NAME}   # project disk, deleted when the JIT project expires
 VENV=/projects/${JIT_ID}/venvs/${PROJECT_NAME}   # gcloud_scripts/build_venv.sh
 export SBATCH_ACCOUNT=${JIT_ID} SBATCH_PARTITION=cpun4s80   # for every sbatch in this script
+# W&B offline: ~140 runs initialising online at once all died in wandb.login / wandb.init (Dec 7, even at
+# a 600 s timeout; one run alone took 2 s) and still ended COMPLETED. Each training run uploads itself
+# while it trains (train.py: wandb beta sync --live); the end-of-sweep summary runs need a wandb sync.
+# The submitit jobs inherit these
+export WANDB_MODE=offline WANDB_LIVE_SYNC=1 WANDB_INIT_TIMEOUT=600 WANDB_X_SERVICE_WAIT=300
 # Under sbatch the script runs from a copy in /var/spool/slurm, so BASH_SOURCE
 # points there; resolve the repo from the submission directory instead.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
@@ -36,7 +41,8 @@ set -u
 # were at the ceiling (C1, G1) or answered (P1). The training junction latch counts the corner cut (fixed Nov 17).
 # To rerun only the diagnostics on a finished sweep: bash scripts/e3t_L64.sh <timestamp>
 GROUP_NAME="e3_twin_rooms"
-SEEDS=(100 101 102 103 104)       # stage-2 seed set, the same as E2 and E3T
+# Stage-2 seed set, the same as E2 and E3T. E3T_SEEDS="1000 ... 1009" is the final-claims rerun (plan, risks)
+read -r -a SEEDS <<< "${E3T_SEEDS:-100 101 102 103 104}"
 L=64
 CUE_INTERVALS=(4 16 64)
 JUNCTION_SHAPING=1.0
@@ -91,7 +97,7 @@ diagnose() {
         hydra/launcher=gcloud \
         hydra.sweep.dir="${STORAGE}/multirun/${NOW}/diagnose_${name}" \
         hydra.launcher.submitit_folder="${STORAGE}/logs/%j" \
-        hydra.launcher.timeout_min=120 \
+        hydra.launcher.timeout_min=$(( 24 * ${#SEEDS[@]} )) \
         $(twin_rooms) \
         +diagnostics.n_episodes="${DIAGNOSTIC_EPISODES}" \
         storage="${STORAGE}" \

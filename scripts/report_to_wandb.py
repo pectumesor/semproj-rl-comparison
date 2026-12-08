@@ -116,7 +116,7 @@ TRANSFER_STEPS = 4096   # the transfer budget of E6 (scripts/transfer_eval.py)
 
 # Keys of the storage-name fields (train.run_names / variant_name), to split a folder name into its settings
 NAME_KEYS = ["encoder", "backbone", "frame_stack", "fs", "grid_cell", "gc", "auxiliary_head", "ah", "bptt", "colour", "goal",
-             "ginfo", "pinfo", "ggrid", "fov", "act", "cpen", "gamma", "ep", "mask", "width", "lr", "aux", "depth",
+             "ginfo", "gi", "pinfo", "pi", "ggrid", "fov", "act", "cpen", "gamma", "ep", "mask", "width", "lr", "aux", "depth",
              "layers", "jshape", "cue", "ph", "modact", "range", "og", "obj", "denc", "mb", "bs", "fx"]
 SPLIT = re.compile(r"_(?=(?:" + "|".join(NAME_KEYS) + r"):)")
 SOLVED = 0.9                    # diagnostics success that counts a twin-room seed as solved (plan, E2)
@@ -130,7 +130,8 @@ SURFACE, INK, MUTED, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e6e3"
 def parse_name(name: str) -> dict:
     """Storage name -> {key: value}, with the short keys and values of over-long names under their long ones."""
     fields = dict(token.split(":", 1) for token in SPLIT.split(name) if ":" in token)
-    for short, long in (("gc", "grid_cell"), ("ah", "auxiliary_head"), ("fs", "frame_stack")):
+    for short, long in (("gc", "grid_cell"), ("ah", "auxiliary_head"), ("fs", "frame_stack"), ("gi", "ginfo"),
+                        ("pi", "pinfo")):
         if short in fields:
             fields[long] = fields.pop(short)
     # A bare switch (goal event slot, target slot) sticks to the value before it: split it off as key: "True"

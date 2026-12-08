@@ -8,6 +8,11 @@ PROJECT_NAME=semproj
 SCRATCH=/projects/${JIT_ID}/results/${PROJECT_NAME}   # project disk, deleted when the JIT project expires
 VENV=/projects/${JIT_ID}/venvs/${PROJECT_NAME}   # gcloud_scripts/build_venv.sh
 export SBATCH_ACCOUNT=${JIT_ID} SBATCH_PARTITION=cpun4s80   # for every sbatch in this script
+# W&B offline: ~140 runs initialising online at once all died in wandb.login / wandb.init (Dec 7, even at
+# a 600 s timeout; one run alone took 2 s) and still ended COMPLETED. Each training run uploads itself
+# while it trains (train.py: wandb beta sync --live); the end-of-sweep summary runs need a wandb sync.
+# The submitit jobs inherit these
+export WANDB_MODE=offline WANDB_LIVE_SYNC=1 WANDB_INIT_TIMEOUT=600 WANDB_X_SERVICE_WAIT=300
 # Under sbatch the script runs from a copy in /var/spool/slurm, so BASH_SOURCE
 # points there; resolve the repo from the submission directory instead.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then

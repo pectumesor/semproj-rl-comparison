@@ -35,7 +35,8 @@ set -u
 # were at the ceiling (C1, G1) or answered (P1). The training junction latch counts the corner cut (fixed Nov 17).
 # To rerun only the diagnostics on a finished sweep: bash scripts/e3t_L64.sh <timestamp>
 GROUP_NAME="e3_twin_rooms"
-SEEDS=(100 101 102 103 104)       # stage-2 seed set, the same as E2 and E3T
+# Stage-2 seed set, the same as E2 and E3T. E3T_SEEDS="1000 ... 1009" is the final-claims rerun (plan, risks)
+read -r -a SEEDS <<< "${E3T_SEEDS:-100 101 102 103 104}"
 L=64
 CUE_INTERVALS=(4 16 64)
 JUNCTION_SHAPING=1.0
@@ -90,7 +91,7 @@ diagnose() {
         hydra/launcher=euler \
         hydra.sweep.dir="${STORAGE}/multirun/${NOW}/diagnose_${name}" \
         hydra.launcher.submitit_folder="${STORAGE}/logs/%j" \
-        hydra.launcher.timeout_min=120 \
+        hydra.launcher.timeout_min=$(( 24 * ${#SEEDS[@]} )) \
         $(twin_rooms) \
         +diagnostics.n_episodes="${DIAGNOSTIC_EPISODES}" \
         storage="${STORAGE}" \

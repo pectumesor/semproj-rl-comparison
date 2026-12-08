@@ -2,8 +2,10 @@
 Training script for the whole ablation
 
 """
+import os
 import sys
 import copy
+import subprocess
 import re
 from datetime import datetime
 from pathlib import Path
@@ -154,6 +156,10 @@ def run_names(cfg: DictConfig):
     if len(storage_name.encode()) > 255:
         storage_name = (storage_name.replace("_act:discrete", "_act:disc", 1)
                         .replace("_colour:room_local", "_colour:rloc", 1))
+    # Then the keys ginfo (gi) and pinfo (pi): an E9 LSTM's name with the separate critic, loop closure and discrete
+    # actions is 259 bytes
+    if len(storage_name.encode()) > 255:
+        storage_name = storage_name.replace("_ginfo:", "_gi:", 1).replace("_pinfo:", "_pi:", 1)
     if len(storage_name.encode()) > 255:
         raise ValueError(f"Storage name is {len(storage_name.encode())} bytes, the limit is 255: {storage_name}")
     return architecture_name, storage_name
@@ -168,8 +174,6 @@ def main(cfg: DictConfig):
     # resolve it once here so the agent, buffers and env all agree on its size
     with open_dict(cfg):
         cfg.env.proprio_dim = compute_proprio_dim(cfg)
-
-    wandb.login()
 
     frame_stack = cfg.observation.frame_stack.enabled
     grid_cell = cfg.observation.grid_cell.enabled
@@ -187,7 +191,7 @@ def main(cfg: DictConfig):
     run_config.update({"architecture_name": architecture_name, "variant_name": variant_name(cfg),
                        "storage_name": storage_name, "room_name": room})
 
-    with wandb.init(entity=cfg.wandb.entity, project=cfg.wandb.project, config=run_config,
+    init_kwargs = dict(entity=cfg.wandb.entity, project=cfg.wandb.project, config=run_config,
                         group=cfg.wandb.group, name=f"{room}_{cfg.observation.name}_{cfg.backbone.name}_{cfg.algorithm.name}_seed_{cfg.seed}",
                         tags=[f"backbone:{cfg.backbone.name}", f"encoder:{cfg.observation.name}",f"algorithm:{cfg.algorithm.name}",
                               f"frame_stack:{frame_stack}", f"grid_cell:{grid_cell}",
@@ -207,7 +211,24 @@ def main(cfg: DictConfig):
                               f"value_norm:{cfg.algorithm.get('value_norm', False)}",
                               f"room_set:{cfg.env.get('room_set', None)}",
                               f"distance_encoding:{OmegaConf.select(cfg, 'observation.distance_encoding.kind', default='none')}"],
-                        sync_tensorboard=True, reinit=True, mode=cfg.wandb.mode):
+                        sync_tensorboard=True, reinit=True)
+    try:
+        if cfg.wandb.mode == "online":
+            wandb.login()
+        run = wandb.init(mode=cfg.wandb.mode, **init_kwargs)
+    except Exception as error:
+        # A failed W&B setup must not cost the run: train and write the metric files without logging
+        print(f"[W&B] init failed, training without W&B: {error!r}")
+        run = wandb.init(mode="disabled", **init_kwargs)
+
+    # Google Cloud runs log offline (the gcloud scripts set WANDB_MODE=offline, WANDB_LIVE_SYNC=1): upload this
+    # run while it trains, one sync per run, so runs started later are never missed
+    live_sync = None
+    if run.settings.mode == "offline" and os.environ.get("WANDB_LIVE_SYNC"):
+        live_sync = subprocess.Popen([sys.executable, "-m", "wandb", "beta", "sync", "--live", "--yes",
+                                      str(Path(run.dir).parent)])
+
+    with run:
 
         sweep_storage = Path(cfg.storage)
         run_dir = sweep_storage / "models" / str(cfg.timestamp) / room / storage_name / f"seed_{cfg.seed}"
@@ -304,6 +325,14 @@ def main(cfg: DictConfig):
                                          max_steps=cfg.env.transfer.max_steps, device=device)
             wandb.run.summary.update({f"Transfer/{target} {key}": value for target, (cr, spl) in transfer.items()
                                       for key, value in (("CR", cr), ("SPL", spl))})
-        
+
+    if live_sync is not None:
+        # The sync ends after uploading the finished run; a stuck upload must not hold the job (wandb sync redoes it)
+        try:
+            live_sync.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            live_sync.terminate()
+            print("[W&B] live sync still running 10 min after the run ended, stopped it")
+
 if __name__ == "__main__":
     main()

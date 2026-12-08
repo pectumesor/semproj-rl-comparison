@@ -20,3 +20,6 @@ account: active-grace-5160
 setup:
   - . /projects/.ivia-jit/cache-env.sh
   - echo "host=$(hostname) nproc=$(nproc)"
+  # Stagger the starts, 10 s per array index (a 30-seed array spreads over 5 min): ~140 runs setting up W&B at
+  # once all timed out on Dec 7. No ${...}: OmegaConf would read it as an interpolation (unset counts as 0 here)
+  - sleep $(( SLURM_ARRAY_TASK_ID * 10 ))

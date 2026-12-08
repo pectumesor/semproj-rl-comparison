@@ -48,7 +48,7 @@ STORAGE_KEYS = ["encoder", "backbone", "frame_stack", "grid_cell", "auxiliary_he
                 "ginfo", "pinfo", "ggrid", "fov", "act", "cpen", "gamma", "ep", "mask", "width", "lr", "aux",
                 "depth", "layers", "jshape", "cue", "ph", "modact", "range", "og", "obj", "denc", "mb", "bs", "fx"]
 # Short keys of names that would pass 255 bytes otherwise (train.run_names), parsed back to the full ones
-STORAGE_ALIASES = {"gc": "grid_cell", "ah": "auxiliary_head", "fs": "frame_stack"}
+STORAGE_ALIASES = {"gc": "grid_cell", "ah": "auxiliary_head", "fs": "frame_stack", "gi": "ginfo", "pi": "pinfo"}
 # Short values of names that would pass 255 bytes otherwise, parsed back to the full ones. They match the value's
 # leading word, so suffixes stay: cont-bl -> continuous-bl, disc3 -> discrete3
 STORAGE_VALUE_ALIASES = {"act": {"cont": "continuous", "disc": "discrete"}, "og": {"nobj": "next_object"},

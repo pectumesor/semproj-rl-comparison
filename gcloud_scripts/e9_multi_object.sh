@@ -8,6 +8,11 @@ PROJECT_NAME=semproj
 SCRATCH=/projects/${JIT_ID}/results/${PROJECT_NAME}   # project disk, deleted when the JIT project expires
 VENV=/projects/${JIT_ID}/venvs/${PROJECT_NAME}   # gcloud_scripts/build_venv.sh
 export SBATCH_ACCOUNT=${JIT_ID} SBATCH_PARTITION=cpun4s80   # for every sbatch in this script
+# W&B offline: ~140 runs initialising online at once all died in wandb.login / wandb.init (Dec 7, even at
+# a 600 s timeout; one run alone took 2 s) and still ended COMPLETED. Each training run uploads itself
+# while it trains (train.py: wandb beta sync --live); the end-of-sweep summary runs need a wandb sync.
+# The submitit jobs inherit these
+export WANDB_MODE=offline WANDB_LIVE_SYNC=1 WANDB_INIT_TIMEOUT=600 WANDB_X_SERVICE_WAIT=300
 # Under sbatch the script runs from a copy in /var/spool/slurm, so BASH_SOURCE
 # points there; resolve the repo from the submission directory instead.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
@@ -37,7 +42,10 @@ set -u
 #   R  told the target's colour only: MLP / FS16 / LSTM-BPTT64 / LSTM-BPTT64 + loop closure (0.1, 80 / 160, LSTM
 #      only: the best E8 setting, e8_lc_coeff)
 #   T  told the colour and the target's distance and bearing (goal_info=oracle, a sign): MLP / LSTM-BPTT64
-# The E4-tuned defaults otherwise (clip head, entropy 0.005, MLP lr 1e-4, LSTM lr 3e-4), E8's env settings.
+# The E4-tuned defaults otherwise (entropy 0.005, MLP lr 1e-4, LSTM lr 3e-4), E8's env settings.
+# Since Dec 7: discrete 3 actions, and the LSTMs with a separate critic (backbone.separate_critic, recurrent only).
+# The Nov 30 pilot (continuous clip head, shared critic, 20261130_103610) collapsed at the action clamp in every arm;
+# in E8 discrete actions (MLP, LSTM) and the separate critic (LSTM) fixed that (e8_lstm_training_probe, Dec 2).
 # The launcher holds 6 Hydra processes at once: at 2G one was OOM-killed before submitting (Nov 30, job 23059468),
 # so 8G, as gcloud_scripts/e8_action_heads.sh.
 # Pilot (seed 100, 6 runs):
@@ -70,8 +78,8 @@ join() { local IFS=","; echo "$*"; }
 # with loop closure ~7 h, each with its final scoring
 MLP="mlp|1440|backbone=mlp_backbone algorithm.lr=${MLP_LR}"
 FS16="fs16|1440|backbone=mlp_backbone algorithm.lr=${MLP_LR} observation.frame_stack.enabled=true observation.frame_stack.size=16"
-LSTM64="lstm64|1440|backbone=lstm_backbone algorithm.lr=${RECURRENT_LR} backbone.bptt_window_size=64 algorithm.minibatch_size=16"
-LSTM64_LC="lstm64lc|1440|backbone=lstm_backbone algorithm.lr=${RECURRENT_LR} backbone.bptt_window_size=64 algorithm.minibatch_size=16 head.auxiliary_head.enabled=true head.auxiliary_head.depth_coeff=0.0 head.auxiliary_head.loop_closure_coeff=0.1 head.auxiliary_head.loop_closure_grad=backbone head.auxiliary_head.eta1=80 head.auxiliary_head.eta2=160"
+LSTM64="lstm64|1440|backbone=lstm_backbone algorithm.lr=${RECURRENT_LR} backbone.bptt_window_size=64 algorithm.minibatch_size=16 backbone.separate_critic=true"
+LSTM64_LC="lstm64lc|1440|backbone=lstm_backbone algorithm.lr=${RECURRENT_LR} backbone.bptt_window_size=64 algorithm.minibatch_size=16 backbone.separate_critic=true head.auxiliary_head.enabled=true head.auxiliary_head.depth_coeff=0.0 head.auxiliary_head.loop_closure_coeff=0.1 head.auxiliary_head.loop_closure_grad=backbone head.auxiliary_head.eta1=80 head.auxiliary_head.eta2=160"
 
 # What the agent is told besides the target's colour, as "label overrides"
 COLOUR="colour env.information.goal_info=none env.information.position_info=none"
@@ -113,6 +121,7 @@ run() {
         env.information.reserve_info_slots=true \
         ${told_overrides} \
         env.gamma=0.999 \
+        env.action_type=discrete \
         algorithm.max_steps="${EPISODE}" \
         ${overrides} \
         wandb.group="${GROUP_NAME}" \

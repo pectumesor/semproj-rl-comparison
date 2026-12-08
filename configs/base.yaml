@@ -10,7 +10,9 @@ wandb:
   project: semproj
   entity: eazevedo-eth-z-rich
   group: ablation    
-  mode: online       # online | offline | disabled
+  # online | offline | disabled. $WANDB_MODE when set: the Google Cloud scripts export offline (Dec 7: ~140 runs
+  # initialising online at once all timed out), synced later with `wandb sync`
+  mode: ${oc.env:WANDB_MODE,online}
 
 seed: 0
 
