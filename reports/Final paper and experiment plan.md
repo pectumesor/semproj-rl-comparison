@@ -16,7 +16,7 @@ This turns the project from "which configuration wins" (a leaderboard, which rev
 - **So the paper does not rank memory models.** E2's ranking is a replication of theirs, kept as a sanity check.
 - **The paper makes three claims:**
   1. **In standard floorplans memory doesn't help.** In E1 and E3 the LSTM never significantly beats the MLP (Holm, α = 0.01). The MLP's lead comes from fixed goals and faster learning, not from the colour place code first suspected (E1). This plan used to say the colour was the cause; E1 rejected that.
-  2. **Memory, being told and the agent's body substitute for each other on one dial.** In E3T at *L* = 64:
+  2. **Memory, being told and the agent's body substitute for each other on one dial.** In E3T at *L* = 64 (replicated on the final seeds 1000–1009 on Dec 8, LSTM − MLP significant in every condition):
      - the MLP is at chance once the cue repeats every 16 steps or less often;
      - the 16-frame stack solves exactly while the last telling still fits in its 16 frames;
      - the LSTM solves every telling interval;
@@ -47,7 +47,7 @@ This turns the project from "which configuration wins" (a leaderboard, which rev
 - **Main result:** memory, being told and the body act as **substitutes**. The telling interval at which each backbone fails is set by its memory: the MLP's heading, the frame stack's 16 frames, the LSTM's state. This comes from E3T, with E2 as the replication of the known memory ranking.
 - **Negative result:** standard floorplans don't test memory (E1, E3). A memoryless agent is an adequate proxy there, and not in repeated, look-alike layouts. This tells practitioners when a memoryless wayfinding proxy is enough.
 - **Secondary results:**
-  - **Loop closure:** it should train the LSTM only. Routing its gradient into the shared encoder makes agents stop moving (e4_lc_routing).
+  - **Loop closure:** with a shared actor-critic trunk it should train the LSTM only: routing its gradient into the shared encoder makes agents stop moving (e4_lc_routing). With a separate critic, full routing no longer collapses, but at coefficient 1.0 it learns much more slowly (E8, Dec 8). At no routing does loop closure make the agent use its memory.
   - **Staged ablation protocol:** a budget-aware protocol (easy → hard rooms with explicit promotion rules), with a check of where cheap easy-room screening agrees with hard-room results (E4).
 
 ## 3. Hypotheses (pre-register before running)
@@ -488,6 +488,19 @@ Every seed reaches the junction (0.99–1.00). AUC, Welch + Holm at α = 0.01 pe
 Launched Nov 12 with `E3T_L=32` (E2: LSTM-BPTT16 solves 2/5 seeds at L = 64), from `~/semproj-rl-comparison` on Euler:
 `E3T_L=32 sbatch --job-name=e3t_launcher --time=3-00:00:00 --ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G --output=/cluster/scratch/eazevedo/semproj/e3_twin_rooms/launcher_%j.out scripts/e3_twin_rooms.sh`
 
+**E3T at L = 64 on the final seeds 1000–1009 (120 runs, Dec 7–8, Google Cloud).** The rerun the risks table asked for before claiming the headline (§8). Same configs as the L = 64 sweep above (`E3T_SEEDS="1000 … 1009" gcloud_scripts/e3t_L64.sh`, launcher 13950, timestamp 20261207210430, results in `/projects/active-grace-5160/results/semproj/e3_twin_rooms`, stats `stats/20261207210430.json`; the project disk is deleted on 10 Jan 2027). All 120 runs and 12 diagnostics jobs finished, no hidden failures. Cells: solved seeds (success ≥ 0.9, E2 diagnostics with 1000 deterministic episodes per seed), then AUC IQM [95% CI].
+
+| Backbone | C4r | C16r | C64r | I0 |
+|---|---|---|---|---|
+| MLP | 5/10, 0.61 [0.50, 0.70] | 0/10 [0.49–0.57], 0.34 [0.30, 0.37] | 0/10 [0.36–0.53], 0.29 [0.23, 0.34] | 0/10 [0.42–0.51], 0.29 [0.25, 0.32] |
+| FS16 | 10/10, 0.81 [0.75, 0.86] | 10/10, 0.77 [0.67, 0.83] | 5/10 [0.43–0.99], 0.46 [0.39, 0.52] | 0/10 [0.49–0.51], 0.34 [0.26, 0.38] |
+| LSTM-BPTT256 | 10/10, 0.91 [0.84, 0.92] | 10/10, 0.89 [0.88, 0.91] | 9/10, 0.88 [0.71, 0.90] | 10/10, 0.85 [0.83, 0.89] |
+
+- **H8 replicates on the final seeds.** LSTM − MLP AUC is significant in every condition (Welch + Holm, α = 0.01): C4r +0.27 (p_holm 3e-4; it missed at 5 seeds, 0.013), C16r +0.55, C64r +0.51, I0 +0.57. The swap at mid-corridor sends every solved LSTM seed to the wrong room (0.00–0.01), except one C4r seed (1.00), which re-reads the cue every 4 steps and needs no state.
+- **Body memory is more common than on seeds 100–104.** The MLP solves C4r in 5/10 seeds (2/5 before), and FS16 solves C64r in 5/10 (1/5 before), so a corridor telling older than 16 frames is held through the pose in half the seeds. The pose probe and the age-binned timing check weren't run on these seeds.
+- **LSTM C64r seed 1000 is a behaviour failure, not a memory one:** it reaches the junction in every episode and then times out in nearly all (success 0.00).
+- **Not in the stats file:** FS16 vs MLP and LSTM vs FS16. `seed_stats.py +stats.vary=backbone` pairs configs that differ in the backbone alone, and FS16 also differs in frame stacking. They need a separate run.
+
 ### E4: Staged ablation of the remaining design choices ("perceive & act") — about 440 runs
 
 This covers the rest of the project title (observation, action, reward, aux, capacity) without the full factorial.
@@ -880,6 +893,19 @@ The MLP results come within about 4 h, the two arm-A LSTMs in about 12 h (72 h t
 
 On 16 slots the BPTT256 runs set the wall-clock time. Implementation and tests are done. `utils/metrics.py` was rescored by the loop-closure session on Nov 21–22, so check with it before editing.
 
+**Loop closure with full routing on the separate critic (10 runs, Dec 7–8, Google Cloud).** Since the separate critic (`backbone.separate_critic`, Dec 2) fixed the LSTM collapse, this asks whether e4_lc_routing's rule ("loop closure trains the LSTM only") was a shared-trunk effect. With the critic separate, `loop_closure_grad=full` trains the actor's encoder and LSTM only, so it is Mirowski et al. 2017's routing minus their shared value features. Arm A in medium_maze (respawn, told nothing), LSTM-BPTT64, separate critic, discrete 3 actions, thresholds 80 / 160, seeds 100–104 (`E8_SEP_ARMS="lstm_sep_lcfull_disc lstm_sep_lcfull1_disc" gcloud_scripts/e8_separate_critic.sh`, launcher 13951, timestamp 20261207210430). The other rows are the same settings from Euler's `e8_separate_critic` (Dec 2–4). Per seed 100–104, from the W&B summaries; goals per episode from the final latency scoring.
+
+| Arm | AUC | Goals per episode | Wiped at each goal | Latency ratio |
+|---|---|---|---|---|
+| no aux | 15.2 / 17.8 / 15.6 / 19.8 / 14.9 | 25.2 / 27.3 / 24.4 / 27.4 / 25.6 | 25.9 / 25.7 / 24.9 / 27.6 / 25.8 | 0.7–0.9 |
+| loop closure 0.1, backbone | 17.4 / 19.7 / 18.3 / 19.9 / 16.6 | 25.7 / 28.4 / 30.6 / 25.7 / 22.8 | 23.9 / 27.6 / 30.0 / 24.9 / 22.1 | 0.7–0.9 |
+| loop closure 0.1, full | 17.0 / 20.7 / 21.9 / 19.6 / 19.1 | 26.6 / 29.8 / 28.3 / 27.0 / 28.4 | 24.4 / 29.9 / 27.7 / 26.4 / 27.5 | 0.7–0.9 |
+| loop closure 1.0, full | 7.0 / 6.6 / 1.5 / 7.9 / 5.2 | 19.4 / 15.4 / 12.1 / 25.3 / 21.7 | 18.5 / 16.0 / 6.3 / 24.4 / 13.8 | 0.7–0.9 |
+
+- **The separate critic removes the full-routing collapse.** At coefficient 1.0 every seed learns (12–25 goals), where the shared trunk failed 4 of 5 seeds in e4_lc_routing (AUC ≈ 0, agents stopped moving). It still learns much more slowly (AUC 1.5–7.9). So the collapse needed the shared critic, and the encoder path alone only slows learning. e4_lc_routing also had a CNN encoder and a collision penalty, so this is not a matched replication.
+- **Full routing at 0.1 has the highest mean AUC** (19.7, against 18.4 backbone and 16.7 no aux). Not tested for significance; the seed ranges overlap.
+- **Memory is still unused.** Wiping the state at each goal costs at most ~2 goals in every arm at 0.1, and later goals are never reached faster (latency ratio < 1). The exception is two seeds at full 1.0, where wiping roughly halves the goals (102: 12.1 → 6.3, 104: 21.7 → 13.8). That is exploratory, on two seeds.
+
 ### E9: Several objects fetched in turn ("remember where you saw it") — 6-run pilot (proposed and implemented Nov 30)
 
 The full spec is `reports/E9 multi-object memory spec.md`. E9 keeps the agent in place after each find (no
@@ -894,6 +920,22 @@ the three routes:
 The primary measure is the latency to targets seen before they were drawn against unseen ones, with the memory wiped
 at each pickup as the causal check (H16–H18). Pilot launched Nov 30 (launcher 23062173, timestamp 20261130_103610, seed 100, 6 runs). No sweep
 until the user approves.
+
+**Pilot rerun with E8's fix (Dec 7–8, Google Cloud, launcher 13952, timestamp 20261207210430, seed 100).** The Nov 30 pilot collapsed at the action clamp in every arm. The rerun uses discrete 3 actions everywhere and a separate critic for the LSTMs (the separate critic exists for recurrent backbones only). Goals per 4096-step episode from the final latency scoring (wiped in brackets), seen / unseen latency ratio (H16 predicts > 1.2 for memory):
+
+| Arm | Backbone | Goals per episode | Seen / unseen ratio |
+|---|---|---|---|
+| T (told the target's bearing) | LSTM-BPTT64 | 31.6 (27.3) | 1.02 |
+| T | MLP | 0.29 | — (too few goals) |
+| R (told the colour only) | LSTM-BPTT64 + loop closure 0.1 | 5.8 (6.3) | 0.91 (wiped 1.01) |
+| R | LSTM-BPTT64 | 1.1 (1.2) | — (too few goals) |
+| R | MLP | 0.32 | — |
+| R | FS16 | OOM-killed at iteration 995 (4.18 GB of 4G), second time | — |
+
+- **The task is learnable now:** told the bearing, the LSTM fetches 31.6 objects per episode, against under 1 for every arm on Nov 30.
+- **The MLP doesn't learn even when told the bearing** (one seed). Its critic is still shared, since the separate critic is recurrent-only.
+- **No sign of memory yet:** the only colour-only arm with enough goals has a seen / unseen ratio of 0.91, so H16 isn't supported in the pilot. That's one seed, below decision point 1 for most arms.
+- **FS16 runs now request 8G** in `scripts/e9_multi_object.sh` (Dec 8); the other arms stay at 4G.
 
 ### Stretch (only if slots are idle)
 - **One converted hospital floor plan** with the final config as a demo figure (for eCAADe).
@@ -1019,7 +1061,7 @@ AAAI-27 workshops (Nov 20) are skipped: the main results won't exist by then. Ba
 | Compute overrun | Cut order in §5. |
 | Reviewers read it as another memory-architecture benchmark (RLBenchNet, SRU, Malegaonkar et al. 2026, POPGym) | Lead with E3T (telling × memory) and the floorplan negative result, and present E2 as a replication. Don't rank backbones in the abstract or the figures' titles (Nov 29). |
 | A paper found later already crosses telling with memory demand | Then the contribution rests on the floorplan audit, the body-memory confound and the wayfinding-proxy angle. Search again before submission. |
-| The headline rests on screening/E1–E3 seeds (100–104), not final seeds | Rerun E3T at *L* = 64 on seeds 1000–1009 before claiming it (seed-set rule, Validity pitfall 11). |
+| The headline rests on screening/E1–E3 seeds (100–104), not final seeds | Done Dec 8: E3T at *L* = 64 on seeds 1000–1009 replicates H8, with LSTM − MLP significant in all four conditions (E3T section). Still open on the final seeds: the FS16 comparisons and the pose probe. |
 
 ## Key references
 

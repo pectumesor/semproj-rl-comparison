@@ -87,6 +87,9 @@ run() {
     local told_label told_overrides name timeout overrides
     read -r told_label told_overrides <<< "${told}"
     IFS="|" read -r name timeout overrides <<< "${backbone}"
+    # FS16 was OOM-killed at 4G twice (Nov 30 in the final scoring, Dec 8 at iteration 995 at 4.18 GB)
+    local mem=4G
+    [[ "${name}" == fs16 ]] && mem=8G
     # The pilot ran seed 100 of its configs on this timestamp already
     local seeds=("${SEEDS[@]}")
     if [[ -n "${PILOT}" ]]; then
@@ -100,7 +103,7 @@ run() {
         hydra.sweep.dir="${STORAGE}/multirun/${NOW}/${arm}_${told_label}_${name}" \
         hydra.launcher.submitit_folder="${STORAGE}/logs/%j" \
         hydra.launcher.timeout_min="${timeout}" \
-        hydra.launcher.mem_per_cpu=4G \
+        hydra.launcher.mem_per_cpu="${mem}" \
         env.room_path="${MAZE}" \
         env.objects.count="${NUM_OBJECTS}" \
         env.on_goal=next_object \
